@@ -153,3 +153,9 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
 - Stack pushes and pulls: PHA is 3 cycles (8-bit) or 4 (16-bit). PLA is 4 or 5. RTS and RTL are 6.
 - JSR (addr,X): the order of pushes and the pointer read is approximated.
 - JSL: 8 cycles. JSR abs: 6 cycles.
+
+## Milestone 3b-bindings: exposing step() to Python
+
+- **`map_err` changes the error type.** `Machine::step` returns `Result<(), Unimplemented>`. `map_err` turns that into a `PyErr` so PyO3 can raise it as a Python `NotImplementedError`. The core never learns about Python.
+- **`?` returns early.** In `step`, `?` returns the Python error if the core failed. Otherwise execution continues to the cycle count.
+- **Test ROMs with a reset vector.** The Python tests write code at `$00:8000` and point the reset vector at it. The CPU then starts in a known state without any setup calls.

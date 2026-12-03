@@ -4,7 +4,7 @@
 // fully strict.
 #![allow(clippy::useless_conversion)]
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use sdnes_core::scheduler::EventKind;
@@ -51,6 +51,19 @@ impl PyMachine {
 
     fn clock(&self) -> u64 {
         self.inner.clock()
+    }
+
+    /// Run one instruction. Returns the master cycles it took.
+    /// Raises NotImplementedError for opcodes that are not written yet.
+    fn step(&mut self) -> PyResult<u64> {
+        let before = self.inner.clock();
+        self.inner.step().map_err(|e| {
+            PyNotImplementedError::new_err(format!(
+                "opcode ${:02X} at ${:06X} is not implemented yet",
+                e.opcode, e.address
+            ))
+        })?;
+        Ok(self.inner.clock() - before)
     }
 
     /// Kind: 0 = ScanlineStart, 1 = Hblank, 2 = Vblank.
