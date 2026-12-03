@@ -56,6 +56,29 @@ impl PyMachine {
         self.inner.bus.rom_len()
     }
 
+    /// Cartridge header from the LoROM header block at $00:FFC0.
+    /// Returns None if the header checksum does not validate.
+    fn rom_info<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let block: Vec<u8> = (0..0x40u32)
+            .map(|i| self.inner.bus.peek(0x00FFC0 + i))
+            .collect();
+        let Some(h) = sdnes_core::bus::header::parse_block(&block) else {
+            return Ok(None);
+        };
+        let d = PyDict::new_bound(py);
+        d.set_item(
+            "title",
+            String::from_utf8_lossy(&h.title).trim_end().to_string(),
+        )?;
+        d.set_item("map_mode", h.map_mode)?;
+        d.set_item("chipset", h.chipset)?;
+        d.set_item("rom_size", h.rom_size_bytes)?;
+        d.set_item("sram_size", h.sram_size_bytes)?;
+        d.set_item("fast_rom", h.fast_rom)?;
+        d.set_item("reset_vector", h.reset_vector)?;
+        Ok(Some(d))
+    }
+
     /// CPU-style read: costs master-clock cycles.
     fn read(&mut self, addr: u32) -> u8 {
         self.inner.bus.read(addr)

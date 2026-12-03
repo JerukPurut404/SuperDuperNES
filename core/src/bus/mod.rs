@@ -5,7 +5,9 @@
 //! `peek` and `peek_u16` are debugger-style reads that cost nothing.
 
 pub mod crc;
+pub mod header;
 pub mod lorom;
+pub mod sram;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use crc::crc32;
