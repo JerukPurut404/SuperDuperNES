@@ -318,3 +318,11 @@ Known gaps:
 - Rust tests cover the fast header and a slow header. The slow test passes only because the fast test proves MEMSEL works. A test that cannot fail proves nothing.
 - Cleanup, still open: `Bus::fast_rom` is `pub` only because tests set it by hand. Once the tests stop doing that, make it private so `load_rom` is the only way to set it.
 - ASSUMPTION: a header that fails validation runs as SlowROM with no SRAM.
+
+## Milestone 5c: headless frame loop
+
+- `frontend/headless.py` runs the core one video frame at a time. Each frame is one `run_until` call with an absolute target: the previous target plus `FRAME_CLOCKS`.
+- The target advances only after `run_until` succeeds. If an opcode is unimplemented, the error leaves the target where it was, so a retry does not skip time.
+- Overshoot: the last instruction can finish past the target. The next target comes from the previous target, not from the clock, so overshoot does not accumulate. ASSUMPTION: overshoot stays under 100 master clocks. The test checks this bound, but the value is a guess, not a measurement. If the test flakes, revisit the bound.
+- `LINE_CLOCKS` (1364) and `FRAME_CLOCKS` (357,368) are copied into Python from `core/src/frame.rs`. ASSUMPTION: the copies match. Later, export them from the bindings instead of copying.
+- The tests use a 32 KB NOP ROM with a `JMP $8000` loop, so frames run without hitting an unimplemented opcode. The one exception is the WDM test, which deliberately uses `$42`.
