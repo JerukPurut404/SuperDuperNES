@@ -151,6 +151,24 @@ impl PyMachine {
         PyBytes::new_bound(py, &self.inner.save_state())
     }
 
+    // Copy of cartridge SRAM. Write it to a .srm file to keep saves between runs.
+    fn sram<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, self.inner.bus.sram())
+    }
+
+    /// Restores cartridge SRAM. The length must match the header's SRAM size.
+    fn load_sram(&mut self, data: &[u8]) -> PyResult<()> {
+        if self.inner.bus.load_sram(data) {
+            Ok(())
+        } else {
+            Err(PyValueError::new_err(format!(
+                "SRAM is {} bytes; got {}",
+                self.inner.bus.sram().len(),
+                data.len()
+            )))
+        }
+    }
+
     fn load_state(&mut self, data: &[u8]) -> PyResult<()> {
         self.inner
             .load_state(data)

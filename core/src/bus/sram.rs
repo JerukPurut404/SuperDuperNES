@@ -12,13 +12,19 @@ pub fn is_sram_bank(bank: u8) -> bool {
     matches!(bank, 0x70..=0x7D | 0xF0..=0xFD)
 }
 
+/// Unbounded SRAM offset: bank index times $8000 plus offset. The caller
+/// reduces it modulo the real SRAM size. Only call for addresses that pass
+/// `is_sram_bank` and have offset < $8000.
+pub fn sram_linear(bank: u8, offset: u16) -> u32 {
+    u32::from(bank & 0x0F) * 0x8000 + u32::from(offset)
+}
+
 /// Index into the SRAM buffer, or None if this address is not SRAM.
 pub fn sram_index(bank: u8, offset: u16, sram_len: usize) -> Option<usize> {
     if sram_len == 0 || !is_sram_bank(bank) || offset >= 0x8000 {
         return None;
     }
-    let linear = usize::from(bank & 0x0F) * 0x8000 + usize::from(offset);
-    Some(linear % sram_len)
+    Some(sram_linear(bank, offset) as usize % sram_len)
 }
 
 #[cfg(test)]
@@ -61,5 +67,12 @@ mod tests {
     fn small_sram_mirrors_within_its_size() {
         assert_eq!(sram_index(0x70, 0x0800, 0x800), Some(0));
         assert_eq!(sram_index(0x70, 0x07FF, 0x800), Some(0x7FF));
+    }
+
+    #[test]
+    fn linear_offset_counts_32k_windows() {
+        assert_eq!(sram_linear(0x70, 0x0000), 0);
+        assert_eq!(sram_linear(0x71, 0x0001), 0x8001);
+        assert_eq!(sram_linear(0xF2, 0x7FFF), 0x1_7FFF);
     }
 }

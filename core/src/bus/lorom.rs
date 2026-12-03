@@ -5,7 +5,9 @@
 //!
 //! Cycle costs are in master-clock ticks. The values below are my best
 //! understanding of the hardware and need checking against a timing reference
-//! before we rely on them for timing-sensitive code (see README, open questions).
+//! before we rely on them for timing-sensitive code.
+
+use super::sram;
 
 /// Banks $00-$3F and $80-$BF hold the "system" areas (WRAM mirror, registers).
 fn is_system_bank(bank: u8) -> bool {
@@ -19,6 +21,8 @@ pub enum Region {
     Wram(u32),
     /// Index into cartridge ROM, before mirroring.
     Rom(u32),
+    /// Unbounded cartridge SRAM offset. The bus reduces it modulo the real SRAM size.
+    Sram(u32),
     /// Memory-mapped chips (PPU, APU, CPU registers). Not implemented yet.
     Io,
     /// Nothing answers here, so the bus returns open-bus data.
@@ -36,7 +40,10 @@ pub fn decode(bank: u8, offset: u16) -> Region {
         let page = u32::from(bank & 0x7F);
         return Region::Rom(page * 0x8000 + u32::from(offset - 0x8000));
     }
-    // Cartridge RAM (banks $70-$7D) is not implemented yet.
+    // Cartridge RAM: banks $70-$7D and $F0-$FD, lower half only.
+    if sram::is_sram_bank(bank) {
+        return Region::Sram(sram::sram_linear(bank, offset));
+    }
     if !is_system_bank(bank) {
         return Region::OpenBus;
     }
@@ -50,6 +57,10 @@ pub fn decode(bank: u8, offset: u16) -> Region {
 /// Master-clock cycles for one CPU access to this address.
 pub fn access_cycles(bank: u8, offset: u16, fast_rom: bool) -> u64 {
     if bank == 0x7E || bank == 0x7F {
+        return 8;
+    }
+    // Cartridge SRAM is 8 cycles even under FastROM. ASSUMPTION.
+    if sram::is_sram_bank(bank) && offset < 0x8000 {
         return 8;
     }
     if is_system_bank(bank) {
@@ -96,6 +107,15 @@ mod tests {
     }
 
     #[test]
+    fn cartridge_ram_decodes_to_sram_region() {
+        assert_eq!(decode(0x70, 0x0000), Region::Sram(0));
+        assert_eq!(decode(0x7D, 0x7FFF), Region::Sram(0x6_FFFF));
+        assert_eq!(decode(0xF1, 0x0010), Region::Sram(0x8010));
+        // Upper half of a $70 bank is still ROM.
+        assert_eq!(decode(0x70, 0x8000), Region::Rom(0x38_0000));
+    }
+
+    #[test]
     fn access_costs_by_region() {
         assert_eq!(access_cycles(0x00, 0x0000, false), 8);
         assert_eq!(access_cycles(0x00, 0x2100, false), 6);
@@ -112,5 +132,12 @@ mod tests {
         assert_eq!(access_cycles(0x80, 0x8000, true), 6);
         assert_eq!(access_cycles(0x00, 0x8000, true), 8);
         assert_eq!(access_cycles(0xC0, 0x0000, true), 6);
+    }
+
+    #[test]
+    fn cartridge_ram_is_slow_even_with_fastrom() {
+        assert_eq!(access_cycles(0xF0, 0x0000, true), 8);
+        assert_eq!(access_cycles(0x70, 0x7FFF, true), 8);
+        assert_eq!(access_cycles(0xF0, 0x8000, true), 6); // ROM half stays fast
     }
 }

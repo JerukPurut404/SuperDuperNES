@@ -1,5 +1,5 @@
 //! The SNES system bus: 24-bit address space, work RAM, cartridge ROM,
-//! open-bus behavior, and the master-clock cost of every CPU access.
+//! cartridge SRAM, open-bus behavior, and the master-clock cost of every CPU access.
 //!
 //! Timing model for now: `read` and `write` add their cost to `clock`.
 //! `peek` and `peek_u16` are debugger-style reads that cost nothing.
@@ -50,6 +50,7 @@ pub struct BusState {
     open_bus_mode: OpenBusMode,
     open_bus: u8,
     wram: Vec<u8>,
+    sram: Vec<u8>,
 }
 
 pub struct Bus {
@@ -59,6 +60,8 @@ pub struct Bus {
     pub fast_rom: bool,
     pub open_bus_mode: OpenBusMode,
     wram: Vec<u8>,
+    /// Cartridge SRAM. Sized from the header by `load_rom`. Empty when the cartridge has none.
+    sram: Vec<u8>,
     rom: Vec<u8>,
     /// CRC-32 of `rom` after the copier header is removed. Saved in states to
     /// confirm the same ROM is loaded.
@@ -74,6 +77,7 @@ impl Bus {
             open_bus_mode: OpenBusMode::LastValue,
             // Allocated once here. Hot-path code never allocates.
             wram: vec![0; WRAM_SIZE],
+            sram: Vec::new(),
             rom: Vec::new(),
             rom_crc: 0, // CRC-32 of an empty image
             open_bus: 0,
@@ -81,6 +85,8 @@ impl Bus {
     }
 
     /// Stores a ROM image. A 512-byte copier header is removed when present.
+    /// Cartridge SRAM is zeroed and resized from the header. The frontend must
+    /// call `load_sram` after this to restore a saved `.srm` file.
     pub fn load_rom(&mut self, image: &[u8]) {
         self.rom = if image.len() % 1024 == 512 {
             image[512..].to_vec()
@@ -88,6 +94,9 @@ impl Bus {
             image.to_vec()
         };
         self.rom_crc = crc32(&self.rom);
+        // ASSUMPTION: a ROM whose header fails validation is treated as having no SRAM.
+        let sram_len = header::parse_lorom(&self.rom).map_or(0, |h| h.sram_size_bytes);
+        self.sram = vec![0; sram_len];
     }
 
     pub fn rom_len(&self) -> usize {
@@ -97,6 +106,21 @@ impl Bus {
     /// CRC-32 of the ROM data, with any copier header removed.
     pub fn rom_crc(&self) -> u32 {
         self.rom_crc
+    }
+
+    /// Current cartridge SRAM contents. Empty when the cartridge has no SRAM.
+    pub fn sram(&self) -> &[u8] {
+        &self.sram
+    }
+
+    /// Replaces SRAM contents. Returns false and changes nothing when the length
+    /// does not match the header's SRAM size.
+    pub fn load_sram(&mut self, data: &[u8]) -> bool {
+        if data.len() != self.sram.len() {
+            return false;
+        }
+        self.sram.copy_from_slice(data);
+        true
     }
 
     /// A CPU read: charges the access cost and updates the open-bus latch.
@@ -117,8 +141,14 @@ impl Bus {
         let (bank, offset) = split(addr);
         self.clock += access_cycles(bank, offset, self.fast_rom);
         self.open_bus = value;
-        if let Region::Wram(index) = decode(bank, offset) {
-            self.wram[index as usize] = value;
+        match decode(bank, offset) {
+            Region::Wram(index) => self.wram[index as usize] = value,
+            Region::Sram(linear) => {
+                if let Some(slot) = self.sram_slot(linear) {
+                    self.sram[slot] = value;
+                }
+            }
+            Region::Rom(_) | Region::Io | Region::OpenBus => {}
         }
     }
 
@@ -147,7 +177,18 @@ impl Bus {
                     Some(self.rom[(index as usize) % self.rom.len()])
                 }
             }
+            Region::Sram(linear) => self.sram_slot(linear).map(|slot| self.sram[slot]),
             Region::Io | Region::OpenBus => None,
+        }
+    }
+
+    /// Index into the SRAM buffer for an unbounded SRAM offset.
+    /// None when the cartridge has no SRAM.
+    fn sram_slot(&self, linear: u32) -> Option<usize> {
+        if self.sram.is_empty() {
+            None
+        } else {
+            Some((linear as usize) % self.sram.len())
         }
     }
 
@@ -166,6 +207,8 @@ impl Bus {
         out.put_u32(self.rom.len() as u32);
         out.put_u32(self.rom_crc);
         out.put_bytes(&self.wram);
+        out.put_u32(self.sram.len() as u32);
+        out.put_bytes(&self.sram);
     }
 
     /// Phase 1 of loading: decodes and checks the bus chunk. Changes nothing.
@@ -184,12 +227,22 @@ impl Bus {
         }
 
         let wram = input.get_bytes(WRAM_SIZE)?;
+
+        // The ROM CRC already matched, so the header gives the same SRAM size.
+        // A different length here means the data is corrupt.
+        let sram_len = input.get_u32()? as usize;
+        if sram_len != self.sram.len() {
+            return Err(StateError::BadValue);
+        }
+        let sram = input.get_bytes(sram_len)?;
+
         Ok(BusState {
             clock,
             fast_rom,
             open_bus_mode,
             open_bus,
             wram,
+            sram,
         })
     }
 
@@ -199,8 +252,10 @@ impl Bus {
         self.fast_rom = state.fast_rom;
         self.open_bus_mode = state.open_bus_mode;
         self.open_bus = state.open_bus;
-        // copy_from_slice reuses the existing 128 KB buffer instead of allocating.
+        // copy_from_slice reuses the existing buffers instead of allocating.
+        // parse_state guarantees both lengths match.
         self.wram.copy_from_slice(&state.wram);
+        self.sram.copy_from_slice(&state.sram);
     }
 }
 
@@ -217,10 +272,24 @@ fn split(addr: u32) -> (u8, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{StateReader, StateWriter};
 
     /// 64 KB ROM whose byte at index i is (i >> 8), so each 256-byte page is recognizable.
     fn sample_rom() -> Vec<u8> {
         (0..0x10000u32).map(|i| (i >> 8) as u8).collect()
+    }
+
+    /// 32 KB LoROM image with a valid header whose SRAM size code is `sram_code`.
+    fn rom_with_sram(sram_code: u8) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        let h = 0x7FC0;
+        rom[h + 0x15] = 0x20;
+        rom[h + 0x17] = 0x05;
+        rom[h + 0x18] = sram_code;
+        let checksum: u16 = 0x1234;
+        rom[h + 0x1C..h + 0x1E].copy_from_slice(&(checksum ^ 0xFFFF).to_le_bytes());
+        rom[h + 0x1E..h + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        rom
     }
 
     #[test]
@@ -324,5 +393,92 @@ mod tests {
         let bus = Bus::new();
         let _ = bus.peek(0x00_0000);
         assert_eq!(bus.clock, 0);
+    }
+
+    #[test]
+    fn sram_is_sized_from_the_header() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x03));
+        assert_eq!(bus.sram().len(), 8 * 1024);
+        assert!(bus.sram().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn sram_reads_and_writes_in_bank_70() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x03));
+        bus.write(0x70_0010, 0xAB);
+        assert_eq!(bus.read(0x70_0010), 0xAB);
+        assert_eq!(bus.peek(0x70_0010), 0xAB);
+    }
+
+    #[test]
+    fn sram_mirrors_through_f0_banks() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x03));
+        bus.write(0x72_0005, 0x3C);
+        assert_eq!(bus.peek(0xF2_0005), 0x3C);
+    }
+
+    #[test]
+    fn sram_is_separate_from_wram() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x03));
+        bus.write(0x70_0010, 0x11);
+        assert_eq!(bus.peek(0x7E_0010), 0);
+    }
+
+    #[test]
+    fn sram_is_absent_when_header_says_none() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x00));
+        assert!(bus.sram().is_empty());
+        assert_eq!(bus.peek(0x70_0010), 0);
+    }
+
+    #[test]
+    fn sram_upper_half_is_rom_not_sram() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x03));
+        let before = bus.peek(0x70_8000);
+        bus.write(0x70_8000, before.wrapping_add(1));
+        assert_eq!(bus.peek(0x70_8000), before); // ROM write dropped
+        assert!(bus.sram().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn sram_access_costs_eight_cycles_even_with_fastrom() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x03));
+        bus.fast_rom = true;
+        bus.read(0xF0_0000);
+        assert_eq!(bus.clock, 8);
+    }
+
+    #[test]
+    fn sram_survives_a_bus_state_round_trip() {
+        let rom = rom_with_sram(0x03);
+        let mut a = Bus::new();
+        a.load_rom(&rom);
+        a.write(0x70_0100, 0x7A);
+        let mut w = StateWriter::new();
+        a.save(&mut w);
+
+        let mut b = Bus::new();
+        b.load_rom(&rom);
+        let mut r = StateReader::new(w.into_bytes());
+        let state = b.parse_state(&mut r).expect("state should parse");
+        b.commit_state(state);
+        assert_eq!(b.peek(0x70_0100), 0x7A);
+    }
+
+    #[test]
+    fn load_sram_rejects_wrong_length() {
+        let mut bus = Bus::new();
+        bus.load_rom(&rom_with_sram(0x03));
+        assert!(!bus.load_sram(&[0u8; 16]));
+        let data = [0x55u8; 8 * 1024];
+        assert!(bus.load_sram(&data));
+        assert_eq!(bus.peek(0x70_0000), 0x55);
     }
 }

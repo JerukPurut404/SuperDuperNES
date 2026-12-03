@@ -7,7 +7,7 @@
 //! input can come from disk, a network, or an older version of the program.
 
 pub const STATE_MAGIC: &[u8; 8] = b"SDNESv01";
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateError {
