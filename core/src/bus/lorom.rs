@@ -127,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn rom_is_fast_only_in_upper_banks_with_memsel() {
+    fn rom_is_fast_only_in_upper_banks() {
         assert_eq!(access_cycles(0x80, 0x8000, false), 8);
         assert_eq!(access_cycles(0x80, 0x8000, true), 6);
         assert_eq!(access_cycles(0x00, 0x8000, true), 8);

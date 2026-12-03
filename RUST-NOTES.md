@@ -277,3 +277,44 @@ Known gaps:
   miss that line's match.
 - `start_video` must be called by the frontend after `load_rom`. Nothing starts
   the frame clock by itself.
+
+## Milestone 5c: run_until
+
+- **`?` on a `Result`** returns early with the error. `run_until` uses it so an
+  unimplemented opcode stops the run and reports its address.
+- **Absolute targets.** `run_until` compares against the clock, not against a
+  count of cycles to run. A caller that passes `frame_start + FRAME_CLOCKS`
+  does not accumulate overshoot from earlier calls.
+- **`debug_assert!`** checks an invariant only in debug builds. Here it catches
+  a `step` that does not advance the clock, which would otherwise loop forever.
+- **Why the loop lives in Rust.** One Python-to-Rust call per frame, instead of
+  one per instruction, keeps the frame loop fast enough for real speed.
+## Milestone 5c: MEMSEL ($420D) and set_buttons
+
+### MEMSEL gates FastROM timing
+- The header's FastROM bit says the cartridge can run fast. MEMSEL bit 0 is the game's own choice to use it. Both must be set.
+- The bus enforces this in its cost calculation, not the CPU, so every access path (opcodes now, DMA later) follows the same rule.
+- `self.fast_rom && self.sysregs.memsel()` uses `&&`, which short-circuits. MEMSEL is read only when the header is fast.
+- MEMSEL is write-only. Reading $420D returns open bus, so `peek` answers `None` for it.
+- `Requests` is `#[must_use]`, so a write must be used or deliberately discarded with `let _ =`.
+- `load_rom` replaces `SysRegs` with `SysRegs::default()`, which clears MEMSEL. The fully qualified path `crate::sysregs::SysRegs` avoids adding an import.
+- `STATE_VERSION` 7: the SREG chunk gained one byte, so older saves are rejected with `UnsupportedVersion(6)`.
+
+### set_buttons
+- `SysRegs::set_buttons` writes through `get_mut(pad)`, which returns `Option`. That makes an out-of-range pad a no-op instead of a panic.
+- `Machine::set_buttons` returns `false` for pad 4 or higher. The Python binding turns that into `ValueError`, so the error reaches the frontend with a clear message.
+
+### ASSUMPTIONs (5c)
+- A slow-header ROM ignores MEMSEL. Real hardware could run a slow-header cartridge fast and fail on slow chips.
+- Banks $00–$7D stay slow even when MEMSEL is set.
+- Reset (here, ROM load) clears MEMSEL. The register sheet gives power-on value 0.
+
+## Milestone 5c: the header's FastROM bit reaches the bus
+
+- A field that is parsed but never copied is a silent bug. `CartHeader.fast_rom` was correct, but `Bus::fast_rom` stayed `false` for every real ROM, so FastROM games ran at SlowROM speed. The bug was caught only because MEMSEL made the expected value depend on it.
+- `load_rom` now reads the header once into `parsed`, then sets both `fast_rom` and the SRAM size from it.
+- `Option::as_ref` borrows the parsed header, so `is_some_and` can read `fast_rom`. The later `map_or` takes ownership. This is the borrow-then-move pattern: borrow first, then consume.
+- `Option::is_some_and` replaces `map_or(false, ...)`, which current clippy flags.
+- Rust tests cover the fast header and a slow header. The slow test passes only because the fast test proves MEMSEL works. A test that cannot fail proves nothing.
+- Cleanup, still open: `Bus::fast_rom` is `pub` only because tests set it by hand. Once the tests stop doing that, make it private so `load_rom` is the only way to set it.
+- ASSUMPTION: a header that fails validation runs as SlowROM with no SRAM.

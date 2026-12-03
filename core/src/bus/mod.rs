@@ -93,18 +93,20 @@ impl Bus {
     }
 
     /// Stores a ROM image. A 512-byte copier header is removed when present.
-    /// Cartridge SRAM is zeroed and resized from the header. The frontend must
+    // Cartridge SRAM is zeroed and resized from the header. The frontend must
     /// call `load_sram` after this to restore a saved `.srm` file.
     pub fn load_rom(&mut self, image: &[u8]) {
+        self.sysregs = crate::sysregs::SysRegs::default();
         self.rom = if image.len() % 1024 == 512 {
             image[512..].to_vec()
         } else {
             image.to_vec()
         };
         self.rom_crc = crc32(&self.rom);
-        // ASSUMPTION: a ROM whose header fails validation is treated as having no SRAM.
-        let sram_len = header::parse_lorom(&self.rom).map_or(0, |h| h.sram_size_bytes);
-        self.sram = vec![0; sram_len];
+        let parsed = header::parse_lorom(&self.rom);
+        // ASSUMPTION: a ROM whose header fails validation runs as SlowROM with no SRAM.
+        self.fast_rom = parsed.as_ref().is_some_and(|h| h.fast_rom);
+        self.sram = vec![0; parsed.map_or(0, |h| h.sram_size_bytes)];
     }
 
     pub fn rom_len(&self) -> usize {
@@ -135,7 +137,7 @@ impl Bus {
     pub fn read(&mut self, addr: u32) -> u8 {
         let addr = addr & ADDRESS_MASK;
         let (bank, offset) = split(addr);
-        self.clock += access_cycles(bank, offset, self.fast_rom);
+        self.clock += access_cycles(bank, offset, self.fast_rom && self.sysregs.memsel());
         let found = match decode(bank, offset) {
             // Some registers clear a flag when read, so this path needs &mut self.
             Region::Io => self.sysregs.read(offset),
@@ -152,7 +154,7 @@ impl Bus {
     pub fn write(&mut self, addr: u32, value: u8) {
         let addr = addr & ADDRESS_MASK;
         let (bank, offset) = split(addr);
-        self.clock += access_cycles(bank, offset, self.fast_rom);
+        self.clock += access_cycles(bank, offset, self.fast_rom && self.sysregs.memsel());
         self.open_bus = value;
         match decode(bank, offset) {
             Region::Wram(index) => self.wram[index as usize] = value,
@@ -474,6 +476,7 @@ mod tests {
         let mut bus = Bus::new();
         bus.load_rom(&rom_with_sram(0x03));
         bus.fast_rom = true;
+        let _ = bus.sysregs.write(crate::sysregs::MEMSEL, 0x01);
         bus.read(0xF0_0000);
         assert_eq!(bus.clock, 8);
     }
@@ -514,5 +517,49 @@ mod tests {
         assert_eq!(bus.take_requests(), Requests::default());
         assert_eq!(bus.read(0x80_4210), 0x82); // bank $80 mirror, flag and CPU version
         assert_eq!(bus.read(0x00_4210), 0x02); // the first read cleared the flag
+    }
+}
+
+#[cfg(test)]
+mod memsel_tests {
+    use super::*;
+
+    /// A 32 KB LoROM image with a valid header at $7FC0 and the given map mode.
+    /// ASSUMPTION: a complement/checksum pair of $0000/$FFFF passes the header check.
+    fn memsel_test_rom(map_mode: u8) -> Vec<u8> {
+        let mut rom = vec![0xEAu8; 0x8000];
+        rom[0x7FD5] = map_mode;
+        rom[0x7FD7] = 0x05; // ROM size: 32 KB
+        rom[0x7FDC..0x7FDE].copy_from_slice(&0u16.to_le_bytes()); // complement
+        rom[0x7FDE..0x7FE0].copy_from_slice(&0xFFFFu16.to_le_bytes()); // checksum
+        rom[0x7FFC..0x7FFE].copy_from_slice(&0x8000u16.to_le_bytes()); // reset vector
+        rom
+    }
+
+    /// Master cycles that one read of `addr` costs.
+    fn read_cost(bus: &mut Bus, addr: u32) -> u64 {
+        let before = bus.clock;
+        let _ = bus.read(addr);
+        bus.clock - before
+    }
+
+    #[test]
+    fn fastrom_header_is_fast_in_bank_80_only_after_memsel() {
+        let mut bus = Bus::new();
+        bus.load_rom(&memsel_test_rom(0x30));
+        assert_eq!(read_cost(&mut bus, 0x80_8000), 8);
+        let _ = bus.sysregs.write(crate::sysregs::MEMSEL, 0x01);
+        assert_eq!(read_cost(&mut bus, 0x80_8000), 6);
+        // Bank $00 stays slow even with MEMSEL set.
+        assert_eq!(read_cost(&mut bus, 0x00_8000), 8);
+    }
+
+    #[test]
+    fn slowrom_header_ignores_memsel() {
+        // The fast test above shows MEMSEL works, so this result is meaningful.
+        let mut bus = Bus::new();
+        bus.load_rom(&memsel_test_rom(0x20));
+        let _ = bus.sysregs.write(crate::sysregs::MEMSEL, 0x01);
+        assert_eq!(read_cost(&mut bus, 0x80_8000), 8);
     }
 }

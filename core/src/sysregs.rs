@@ -1,5 +1,5 @@
-//! System registers at $4200–$421F: NMI and IRQ control, status flags, and
-//! auto-joypad results.
+//! System registers at $4200–$421F: NMI and IRQ control, status flags,
+//! auto-joypad results, and MEMSEL ($420D).
 //!
 //! This module holds the rules only. It does not know about the bus or the
 //! scheduler. The bus will route addresses here, and the event handler will
@@ -20,10 +20,11 @@ pub const TIMEUP: u16 = 0x4211;
 pub const HVBJOY: u16 = 0x4212;
 pub const JOY_FIRST: u16 = 0x4218;
 pub const JOY_LAST: u16 = 0x421F;
+/// Write-only. Bit 0 selects FastROM timing for banks $80–$FF.
+pub const MEMSEL: u16 = 0x420D;
 
 /// RDNMI bits 3–0: CPU version. ASSUMPTION: 2.
 const CPU_VERSION: u8 = 0x02;
-
 /// The H and V compare values are 9 bits wide.
 const TIMER_MASK: u16 = 0x01FF;
 
@@ -65,6 +66,8 @@ pub struct SysRegs {
     buttons: [u16; 4],
     /// Auto-read results shown at $4218–$421F.
     joy: [u16; 4],
+    /// MEMSEL bit 0. True means the CPU may use FastROM timing (if the header allows it).
+    memsel: bool,
 }
 
 impl SysRegs {
@@ -137,6 +140,10 @@ impl SysRegs {
                 self.vtime = (self.vtime & 0x00FF) | (u16::from(value & 1) << 8);
                 Requests::default()
             }
+            MEMSEL => {
+                self.memsel = (value & 0x01) != 0;
+                Requests::default()
+            }
             _ => Requests::default(),
         }
     }
@@ -200,6 +207,12 @@ impl SysRegs {
             _ => None,
         }
     }
+
+    /// MEMSEL bit 0. The bus combines this with the header's FastROM bit.
+    pub fn memsel(&self) -> bool {
+        self.memsel
+    }
+
     /// Sets the live state of one pad (0–3) from the frontend.
     pub fn set_buttons(&mut self, pad: usize, bits: u16) {
         if let Some(slot) = self.buttons.get_mut(pad) {
@@ -218,6 +231,7 @@ impl SysRegs {
         for word in self.buttons.iter().chain(self.joy.iter()) {
             w.put_u16(*word);
         }
+        w.put_bool(self.memsel);
     }
 
     /// Reads a saved block into a new value. The caller swaps it in only after
@@ -232,6 +246,7 @@ impl SysRegs {
         let in_hblank = r.get_bool()?;
         let buttons = [r.get_u16()?, r.get_u16()?, r.get_u16()?, r.get_u16()?];
         let joy = [r.get_u16()?, r.get_u16()?, r.get_u16()?, r.get_u16()?];
+        let memsel = r.get_bool()?;
         if htime > TIMER_MASK || vtime > TIMER_MASK {
             return Err(StateError::BadValue);
         }
@@ -245,6 +260,7 @@ impl SysRegs {
             in_hblank,
             buttons,
             joy,
+            memsel,
         })
     }
 }
@@ -272,7 +288,6 @@ mod tests {
             }
         );
         assert_eq!(regs.peek(RDNMI), Some(0x80 | CPU_VERSION));
-
         regs.on_vblank_end();
         assert_eq!(regs.write(NMITIMEN, 0x80), Requests::default());
         assert_eq!(
@@ -427,6 +442,30 @@ mod tests {
     }
 
     #[test]
+    fn memsel_write_sets_bit_zero_and_reads_as_open_bus() {
+        let mut regs = SysRegs::default();
+        assert!(!regs.memsel());
+        let _ = regs.write(MEMSEL, 0x01);
+        assert!(regs.memsel());
+        // MEMSEL is write-only, so a read gets open bus.
+        assert_eq!(regs.peek(MEMSEL), None);
+        // Only bit 0 counts.
+        let _ = regs.write(MEMSEL, 0xFE);
+        assert!(!regs.memsel());
+    }
+
+    #[test]
+    fn memsel_survives_save_and_parse() {
+        let mut regs = SysRegs::default();
+        let _ = regs.write(MEMSEL, 0x01);
+        let mut w = StateWriter::new();
+        regs.save(&mut w);
+        let mut r = StateReader::new(w.into_bytes());
+        let loaded = SysRegs::parse(&mut r).expect("valid save");
+        assert!(loaded.memsel());
+    }
+
+    #[test]
     fn save_and_parse_round_trip() {
         let mut regs = SysRegs::default();
         let _ = regs.write(NMITIMEN, 0xB1);
@@ -435,7 +474,6 @@ mod tests {
         let _ = regs.on_vblank_start();
         let _ = regs.on_timer_match();
         regs.set_buttons(2, 0x4321);
-
         let mut w = StateWriter::new();
         regs.save(&mut w);
         let mut r = StateReader::new(w.into_bytes());
