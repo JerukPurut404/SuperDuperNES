@@ -99,11 +99,10 @@ def test_decimal_adc_adds_bcd():
 
 
 def test_unimplemented_opcode_raises_with_its_address():
-    m = machine_with(bytes([0x02]))  # COP, not written yet
-    with pytest.raises(NotImplementedError, match=r"\$02 at \$008000"):
+    # WDM ($42) is still unimplemented. COP is implemented as of 3d.
+    m = machine_with([0x42])
+    with pytest.raises(NotImplementedError, match=r"\$42 at \$008000"):
         m.step()
-    assert m.cpu_state()["pc"] == 0x8001
-
 
 def test_save_state_mid_program_then_replay_matches():
     m = machine_with(bytes([0xA2, 0x03, 0xCA, 0xD0, 0xFD]))

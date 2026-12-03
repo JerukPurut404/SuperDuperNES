@@ -168,3 +168,20 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
 - **Derive `PartialEq` to compare enums.** `mode != Mode::Immediate` needs `PartialEq` on `Mode`, which the enum derives.
 - **Shifts compute the carry before writing it.** `shift_value` saves `old_carry` first. ROL and ROR read the old carry, while C is overwritten with the bit shifted out.
 - **`set_nz` now exists in three files** (`ops.rs`, `stack.rs`, `logic.rs`). Merge them into one helper in the next cleanup milestone.
+
+## 3d: BRK, COP, RTI, WAI, STP, NMI/IRQ
+- `pub(super)` makes a method visible to the parent module (`instructions`) and to nothing else. The `step` loop calls `take_pending_interrupt`, `brk`, `wai`, and the other operations through it.
+- `let [lo, hi] = value.to_le_bytes();` destructures a fixed-size array into two bindings.
+- `if` and `match` are expressions. `p = if software { p | BREAK_BIT } else { p & !BREAK_BIT };` sets the bit or clears it with one line.
+- `on_event` matches every `EventKind` variant with no `_` arm. Adding a variant later produces a compile error at this match, so nothing is silently ignored.
+- Interrupt state (`waiting`, `stopped`, `nmi_pending`, `irq_pending`) is plain `bool` fields in `Cpu`. Save states therefore capture a mid-WAI machine, and the state stays deterministic.
+- `Cpu::load` parses into locals and assigns at the end, so a failed read leaves the struct unchanged.
+- Tests that need I clear must set `flag_i = false` explicitly. `Registers::power_on` sets I, so a test that forgets it sees masked IRQs.
+- ASSUMPTION: a hardware interrupt entry costs two internal cycles, then its pushes and vector read. Native: 8 accesses (64 master cycles). Emulation: 7 (56).
+- ASSUMPTION: BRK and COP cost 8 accesses native (64) and 7 emulation (56), including the signature fetch.
+- ASSUMPTION: WAI and STP each cost two internal cycles. A halted processor idles one internal cycle per step.
+- ASSUMPTION: IRQ is latched, not level-triggered. It stays pending until taken. Level behaviour comes with real IRQ sources.
+- ASSUMPTION: WAI wakes on any latched NMI or IRQ, even a masked IRQ. A masked IRQ stays latched until I is cleared.
+- ASSUMPTION: every interrupt entry clears D and sets PB to 0. Pushes the B bit in emulation mode for BRK and COP only.
+- Vectors are from memory of the datasheet. Verify before milestone 4.
+- COP moved out of the unimplemented-opcode examples. WDM ($42) is the new example.

@@ -11,6 +11,7 @@
 //! lists every one.
 
 pub mod flow;
+pub mod interrupt;
 pub mod logic;
 pub mod modes;
 pub mod ops;
@@ -30,11 +31,31 @@ pub struct Unimplemented {
 }
 
 impl Machine {
-    /// Runs one instruction.
+    /// Runs one instruction, or one idle cycle while halted.
+    ///
+    /// Each boundary checks, in order: STP holds everything. WAI waits for any
+    /// latched interrupt. A latched NMI, or an IRQ when I is clear, is taken
+    /// before the next opcode fetch.
     ///
     /// On `Err`, the opcode byte has already been fetched and PC has moved past
     /// it. The caller should stop rather than keep stepping.
     pub fn step(&mut self) -> Result<(), Unimplemented> {
+        if self.cpu.stopped {
+            // ASSUMPTION: a stopped processor idles one internal cycle per step.
+            self.internal_cycle();
+            return Ok(());
+        }
+        if self.cpu.waiting {
+            if !self.cpu.nmi_pending && !self.cpu.irq_pending {
+                self.internal_cycle();
+                return Ok(());
+            }
+            // WAI ends on any latched interrupt, even one that I masks.
+            self.cpu.waiting = false;
+        }
+        if self.take_pending_interrupt() {
+            return Ok(());
+        }
         let address = self.cpu.regs.program_address();
         let opcode = self.fetch8();
         self.execute(opcode, address)
@@ -327,6 +348,13 @@ impl Machine {
             0x14 => self.trb(Mode::Direct),
             0x1C => self.trb(Mode::Absolute),
 
+            // Interrupts and halts (interrupt.rs)
+            0x00 => self.brk(),
+            0x02 => self.cop(),
+            0x40 => self.rti(),
+            0xCB => self.wai(),
+            0xDB => self.stp(),
+
             _ => return Err(Unimplemented { opcode, address }),
         }
         Ok(())
@@ -493,11 +521,11 @@ mod tests {
 
     #[test]
     fn unimplemented_opcode_reports_its_address() {
-        let mut m = load(&[0x02]); // COP: not implemented yet
+        let mut m = load(&[0x42]); // WDM: not implemented yet
         assert_eq!(
             m.step(),
             Err(Unimplemented {
-                opcode: 0x02,
+                opcode: 0x42,
                 address: PROGRAM,
             })
         );

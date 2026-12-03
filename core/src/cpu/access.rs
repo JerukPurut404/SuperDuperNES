@@ -78,7 +78,13 @@ impl Machine {
 
     /// Handles one due event. Milestone 2 has no consumers yet, so this is the
     /// dispatch point where PPU, DMA, and IRQ will attach later.
-    fn on_event(&mut self, _at: u64, _kind: EventKind) {}
+    fn on_event(&mut self, _at: u64, kind: EventKind) {
+        match kind {
+            EventKind::Nmi => self.cpu.nmi_pending = true,
+            EventKind::Irq => self.cpu.irq_pending = true,
+            EventKind::ScanlineStart | EventKind::Hblank | EventKind::Vblank => {}
+        }
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,10 @@ pub enum EventKind {
     ScanlineStart = 0,
     Hblank = 1,
     Vblank = 2,
+    /// Latches a pending NMI on the CPU.
+    Nmi = 3,
+    /// Latches a pending IRQ on the CPU.
+    Irq = 4,
 }
 
 impl EventKind {
@@ -22,6 +26,8 @@ impl EventKind {
             0 => Some(Self::ScanlineStart),
             1 => Some(Self::Hblank),
             2 => Some(Self::Vblank),
+            3 => Some(Self::Nmi),
+            4 => Some(Self::Irq),
             _ => None,
         }
     }
