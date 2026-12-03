@@ -6,6 +6,7 @@
 pub mod access;
 pub mod addressing;
 pub mod arithmetic;
+pub mod instructions;
 pub mod registers;
 use crate::bus::Bus;
 use crate::state::{StateError, StateReader, StateWriter};
