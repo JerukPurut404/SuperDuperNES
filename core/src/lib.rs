@@ -1,0 +1,14 @@
+//! SuperDuperNES core.
+//!
+//! Rules for this crate:
+//! - No filesystem, threads, wall-clock time, or printing in emulation code.
+//! - All machine state is plain numbers and fixed-size or growable byte storage.
+//! - The public API uses only integers, bools, and byte slices/vectors.
+
+pub mod bus;
+pub mod cpu;
+pub mod machine;
+pub mod scheduler;
+pub mod state;
+
+pub use machine::Machine;

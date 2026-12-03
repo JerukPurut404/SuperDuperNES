@@ -1,0 +1,111 @@
+# SuperDuperNES: Rust learning log
+
+One entry per Rust concept introduced in Milestone 1, with the reason we used it here.
+
+---
+
+### 1. Cargo workspaces, crates, and lib targets
+- **What:** `Cargo.toml` at the root lists member crates. Each crate has its own `Cargo.toml`.
+  `[lib] crate-type` controls output: `rlib` for Rust linking, `cdylib` for a C-compatible library (Python, Android).
+- **Why:** The core can compile with zero dependencies and no Python. The bindings crate
+  depends on the core and adds PyO3.
+- **Gotcha:** The core crate is named `sdnes-core`, not `core`. Rust already has a
+  standard `core` crate, and a clash makes paths like `core::...` ambiguous.
+
+### 2. Modules and visibility
+- **What:** `mod bus;` loads `bus.rs` or `bus/mod.rs`. Items are private by default. `pub` exposes
+  them to the parent. `pub use` re-exports them under a shorter path.
+- **Why:** The layout matches the architecture. `bus::lorom` is an internal detail, and `Machine`
+  is the public face of the crate.
+
+### 3. Structs, `impl` blocks, and `Self`
+- **What:** `struct` holds data, `impl` adds methods. `&self` reads, `&mut self` writes, and
+  `self` consumes. `Self` is the type being implemented.
+- **Why:** The 65C816 registers are one struct with a method per rule (for example,
+  `acc_is_8bit`), so width rules live in one place.
+
+### 4. Derive macros: `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Default`
+- **What:** `#[derive(...)]` writes trait implementations for us.
+- **Why:** `Copy` lets `let r = self.inner.cpu.regs;` copy the register struct (it's just numbers).
+  `Debug` and `PartialEq` make `assert_eq!` work. `Default` gives `Scheduler::default()`.
+
+### 5. Integer types, explicit widths, and `as` casts
+- **What:** The CPU uses `u8`, `u16`, `u32`, `u64` on purpose. `as` truncates:
+  `0x1234u16 as u8 == 0x34`. `u16::from(u8)` widens safely and can't truncate.
+- **Why:** SNES arithmetic depends on exact widths. Debug builds panic on overflow
+  with `+`, so code that expects wrapping says so with `wrapping_add` or masks.
+
+### 6. Constants and fixed sizes
+- **What:** `const` values are inlined at compile time. `vec![0; WRAM_SIZE]` allocates
+  once, in `Bus::new`.
+- **Why:** The hot path never allocates. I used `vec!` rather than `Box::new([0; N])`,
+  because the latter builds the 128 KB array on the stack first, which is risky on
+  threads with small stacks (Android).
+
+### 7. Ownership and borrowing: disjoint field borrows
+- **What:** `machine.cpu.reset(&machine.bus)` looks like two borrows of `machine`.
+  Rust allows it because the borrows are of different fields.
+  - *Conflict to watch for:* `machine.cpu.reset(&mut machine)` borrows all of `machine` mutably
+    twice, so the compiler rejects it.
+  - *Resolution 1:* borrow the specific fields: `machine.cpu.reset(&machine.bus)`.
+  - *Resolution 2:* read a value into a local first, then call the method.
+
+### 8. Slices and deref coercion
+- **What:** `&[u8]` is a view of bytes. `&Vec<u8>` coerces to `&[u8]` automatically when passed to a function.
+- **Why:** Functions accept any byte container without copying, and the save code can pass
+  a `Vec` where a slice is expected.
+
+### 9. Lifetimes, and why `StateReader` owns its bytes
+- **What:** A struct holding `&'a [u8]` needs a lifetime parameter, and lifetimes spread
+  through every type that touches it.
+- **Why:** `StateReader` takes ownership of a `Vec<u8>` (one copy at load time). Save-state
+  loads are rare, so the copy costs nothing, and the code stays simple. We can revisit if profiling says otherwise.
+
+### 10. `Option` and `Result`, the `?` operator, and combinators
+- **What:** `Option<T>` is `Some(T)` or `None`. `Result<T, E>` is `Ok(T)` or `Err(E)`.
+  `?` returns early on `None` or `Err`. `ok_or`, `ok_or_else`, `map_err`, and `unwrap_or_else`
+  convert between them.
+- **Why:** Reads from a bad save state return errors, not panics. Unmapped memory returns
+  `None`, so the bus decides what open bus means.
+
+### 11. Enums and exhaustive `match`
+- **What:** An enum is one of several named variants. `match` must cover every variant or
+  the compiler refuses. `#[repr(u8)]` fixes the numeric value. `from_u8` converts back from a byte.
+- **Why:** `Region` and `EventKind` are closed sets. If we add a region later, every
+  `match` that needs updating becomes a compile error, not a runtime surprise.
+
+### 12. `matches!` and range patterns
+- **What:** `matches!(bank, 0x00..=0x3F | 0x80..=0xBF)` tests a pattern and returns a bool.
+- **Why:** It's the most readable way to express "system bank" rules.
+
+### 13. Heaps, `Reverse`, and tuple ordering
+- **What:** `BinaryHeap` is a max-heap. `Reverse(x)` flips comparison, so the smallest pops first.
+  Tuples compare field by field, so `(time, sequence, kind)` gives time order, then insertion order.
+- **Why:** This replaces a hand-written `Ord` impl (the previous draft had one with a subtle
+  bug risk). Derived ordering can't drift out of sync with the fields.
+
+### 14. Closures and iterator adapters
+- **What:** `|x| x + 1` is a closure. `map` transforms items, `collect` gathers them into a
+  collection, `is_some_and` tests an `Option` without unwrapping it.
+- **Why:** Concise and checked by the compiler. `sort` on the event list makes save output deterministic.
+
+### 15. Unit tests next to the code
+- **What:** `#[cfg(test)] mod tests { use super::*; #[test] fn ... }` compiles only under `cargo test`.
+  `assert_eq!` needs `Debug` and `PartialEq`.
+- **Why:** Tests sit beside the code they cover, and `use super::*` pulls in private items.
+
+### 16. Doc comments and the `//!` vs `///` difference
+- **What:** `//!` documents the enclosing module or crate. `///` documents the next item.
+- **Why:** `cargo doc` generates API docs from them, and they explain why code is shaped the way it is.
+
+### 17. PyO3 (`#[pyclass]`, `#[pymethods]`, `Bound`)
+- **What:** `#[pyclass]` exposes a Rust struct as a Python class. `#[pymethods]` exposes its methods.
+  `#[new]` is the constructor. `Bound<'py, T>` is a Python object tied to the GIL token `py`.
+  `PyResult<T>` turns a Rust error into a Python exception via `map_err`.
+- **Why:** The bindings only convert types and never hold emulation logic. `Option<&[u8]>` lets
+  Python pass `None` or `bytes`.
+
+## Lint suppressions
+- clippy::useless_conversion on PyMachine (bindings-python): PyO3 0.22's
+  #[pymethods] macro inserts PyErr -> PyErr conversions. Not our code.
+  Revisit when PyO3 is upgraded.

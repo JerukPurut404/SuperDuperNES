@@ -1,0 +1,9 @@
+[package]
+name = "sdnes-core"
+version.workspace = true
+edition.workspace = true
+description = "Deterministic, allocation-free SNES core. No platform dependencies."
+publish = false
+
+[dependencies]
+# Intentionally empty. The core must stay portable (Android later).

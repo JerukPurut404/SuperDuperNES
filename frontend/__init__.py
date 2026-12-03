@@ -1,0 +1,1 @@
+"""SuperDuperNES desktop frontend."""

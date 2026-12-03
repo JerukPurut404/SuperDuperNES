@@ -1,0 +1,13 @@
+[package]
+name = "sdnes-bindings-python"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "sdnes"
+crate-type = ["cdylib"]
+
+[dependencies]
+sdnes-core = { path = "../core" }
+pyo3 = { version = "0.22", features = ["extension-module"] }

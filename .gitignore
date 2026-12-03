@@ -1,0 +1,10 @@
+target/
+.venv/
+__pycache__/
+*.so
+*.pyd
+# Never commit ROMs or your save data.
+*.sfc
+*.smc
+*.srm
+*.state

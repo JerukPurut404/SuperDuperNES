@@ -1,0 +1,108 @@
+// PyO3 0.22's #[pymethods] macro generates PyErr -> PyErr conversions for
+// every method returning PyResult. Clippy reports them at our signatures,
+// but we did not write them. Allowed for this crate only; sdnes-core stays
+// fully strict.
+#![allow(clippy::useless_conversion)]
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use sdnes_core::scheduler::EventKind;
+use sdnes_core::Machine;
+
+#[pyclass(name = "Machine")]
+pub struct PyMachine {
+    inner: Machine,
+}
+
+#[pymethods]
+impl PyMachine {
+    #[new]
+    #[pyo3(signature = (rom=None))]
+    fn new(rom: Option<&[u8]>) -> Self {
+        let mut inner = Machine::new();
+        if let Some(image) = rom {
+            inner.load_rom(image);
+        }
+        Self { inner }
+    }
+
+    fn load_rom(&mut self, image: &[u8]) {
+        self.inner.load_rom(image);
+    }
+
+    fn rom_size(&self) -> usize {
+        self.inner.bus.rom_len()
+    }
+
+    /// CPU-style read: costs master-clock cycles.
+    fn read(&mut self, addr: u32) -> u8 {
+        self.inner.bus.read(addr)
+    }
+
+    /// Side-effect-free read.
+    fn peek(&self, addr: u32) -> u8 {
+        self.inner.bus.peek(addr)
+    }
+
+    fn write(&mut self, addr: u32, value: u8) {
+        self.inner.bus.write(addr, value);
+    }
+
+    fn clock(&self) -> u64 {
+        self.inner.clock()
+    }
+
+    /// Kind: 0 = ScanlineStart, 1 = Hblank, 2 = Vblank.
+    fn schedule(&mut self, at: u64, kind: u8) -> PyResult<()> {
+        let kind = EventKind::from_u8(kind)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown event kind {kind}")))?;
+        self.inner.scheduler.schedule(at, kind);
+        Ok(())
+    }
+
+    /// Returns a list of (scheduled_time, kind) for events that fired.
+    fn idle(&mut self, cycles: u64) -> Vec<(u64, u8)> {
+        self.inner
+            .idle(cycles)
+            .into_iter()
+            .map(|(at, kind)| (at, kind as u8))
+            .collect()
+    }
+
+    fn cpu_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.inner.cpu.regs;
+        let d = PyDict::new_bound(py);
+        d.set_item("c", r.c)?;
+        d.set_item("a", r.a())?;
+        d.set_item("b", r.b())?;
+        d.set_item("x", r.x)?;
+        d.set_item("y", r.y)?;
+        d.set_item("sp", r.sp)?;
+        d.set_item("dp", r.dp)?;
+        d.set_item("pc", r.pc)?;
+        d.set_item("pb", r.pb)?;
+        d.set_item("db", r.db)?;
+        d.set_item("p", r.get_p())?;
+        d.set_item("e", r.flag_e)?;
+        d.set_item("clock", self.inner.clock())?;
+        Ok(d)
+    }
+
+    fn save_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, &self.inner.save_state())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> PyResult<()> {
+        self.inner
+            .load_state(data)
+            .map_err(|e| PyValueError::new_err(format!("invalid save state: {e:?}")))
+    }
+}
+
+#[pymodule]
+fn sdnes(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyMachine>()?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}
