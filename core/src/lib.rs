@@ -10,5 +10,6 @@ pub mod cpu;
 pub mod machine;
 pub mod scheduler;
 pub mod state;
+pub mod sysregs;
 
 pub use machine::Machine;
