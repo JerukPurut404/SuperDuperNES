@@ -10,6 +10,27 @@ use pyo3::types::{PyBytes, PyDict};
 use sdnes_core::scheduler::EventKind;
 use sdnes_core::Machine;
 
+/// Turns a Python event argument into an EventKind.
+/// Accepts a name ("scanline", "hblank", "vblank", "nmi", "irq")
+/// or the number used by the integer interface (0 to 4).
+fn parse_event_kind(obj: &Bound<'_, PyAny>) -> PyResult<EventKind> {
+    if let Ok(name) = obj.extract::<String>() {
+        return match name.as_str() {
+            "scanline" => Ok(EventKind::ScanlineStart),
+            "hblank" => Ok(EventKind::Hblank),
+            "vblank" => Ok(EventKind::Vblank),
+            "nmi" => Ok(EventKind::Nmi),
+            "irq" => Ok(EventKind::Irq),
+            other => Err(PyValueError::new_err(format!(
+                "unknown event name {other:?}"
+            ))),
+        };
+    }
+    let number: u8 = obj.extract()?;
+    EventKind::from_u8(number)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown event kind {number}")))
+}
+
 #[pyclass(name = "Machine")]
 pub struct PyMachine {
     inner: Machine,
@@ -66,10 +87,11 @@ impl PyMachine {
         Ok(self.inner.clock() - before)
     }
 
-    /// Kind: 0 = ScanlineStart, 1 = Hblank, 2 = Vblank.
-    fn schedule(&mut self, at: u64, kind: u8) -> PyResult<()> {
-        let kind = EventKind::from_u8(kind)
-            .ok_or_else(|| PyValueError::new_err(format!("unknown event kind {kind}")))?;
+    /// Schedule an event at a master-clock time.
+    /// `kind` is a name ("scanline", "hblank", "vblank", "nmi", "irq")
+    /// or a number (0 scanline, 1 hblank, 2 vblank, 3 nmi, 4 irq).
+    fn schedule(&mut self, at: u64, kind: &Bound<'_, PyAny>) -> PyResult<()> {
+        let kind = parse_event_kind(kind)?;
         self.inner.scheduler.schedule(at, kind);
         Ok(())
     }
