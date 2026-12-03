@@ -328,3 +328,44 @@ Known gaps:
 - The tests use a 32 KB NOP ROM with a `JMP $8000` loop, so frames run without hitting an unimplemented opcode. The one exception is the WDM test, which deliberately uses `$42`.
 - The Python binding's write() goes through Machine::write, so a $420B write from Python runs DMA. tests/test_dma.py guards this path.
 
+
+## Milestone 5c: headless frame loop
+
+- The frame loop runs in Rust. Python calls `run_until` once per frame with an absolute target, so a frame is one call, not about 25,000 `step()` calls.
+- The target advances only after a successful run. An unimplemented opcode therefore does not skip time.
+- ASSUMPTION: the overshoot bound (under 100 clocks) is an estimate, not a measurement.
+- ASSUMPTION: `LINE_CLOCKS` and `FRAME_CLOCKS` are copied into `frontend/headless.py` from `core/src/frame.rs`. Export them from the bindings later so they cannot drift.
+- Concept: `debug_assert!` inside the `run_until` loop checks that every `step` advances the clock, so a stalled CPU fails loudly in debug builds.
+
+## Milestone 6a: general DMA and the WRAM port
+
+- `dma.rs` holds the registers and the byte planner. It never touches the bus or the clock.
+- `$420B` runs transfers inside the write. The CPU is halted for the whole transfer.
+- Each DMA byte is: charge 8 clocks, move the byte, then `service_events`. An H-blank IRQ can land between bytes.
+- Chained starts (a `$420B` write made by a DMA byte) loop inside `run_pending_dma`. Recursion would grow the stack with each chain.
+- `$2180–$2183` is the WRAM data port, visible to the CPU.
+- `$420C` (HDMAEN) is stored only. No HDMA runs yet.
+- The save chunk `DMA ` sits between `SREG` and `SCHD`. The BUS chunk gained the 17-bit WRAM port address. `STATE_VERSION` is 8.
+- The Python `write()` goes through `Machine::write`, so a `$420B` write from Python runs DMA. `tests/test_dma.py` guards this path.
+- ASSUMPTION: 8 master clocks per DMA byte, whatever the ROM speed.
+- ASSUMPTION: 8 clocks of setup per channel.
+- ASSUMPTION: channel registers are written back at the end of each channel, not after each byte.
+- ASSUMPTION: `$2181–$2183` read as open bus. Reset clears the port address.
+- Concepts: `impl Iterator` as a return type (`channels_in`) lets the caller loop without building a list. Returning `Option<(usize, u8)>` from `decode` makes "not a DMA register" a value, not a panic.
+- Not modelled: DMA into `$2100–$213F` and `$2140–$2143` (writes are accepted but do nothing until those exist), the H-blank HDMA pause, and mid-transfer reads of DMA registers.
+
+## Milestone 7a: PPU register file and video memory ports
+
+- `ppu/mod.rs` holds the registers and the address rules. `ppu/memory.rs` holds the bytes. Neither touches the bus or the scheduler.
+- Write-only registers ($2100–$2133) are stored as the last value written. Logic registers read their state from fields, not from the raw copy.
+- VRAM: 64 KB, 15-bit word address. VMAIN bits 1–0 choose the step (1, 32, or 128). Bit 7 chooses whether the step happens after the `$2118` write or the `$2119` write.
+- CGRAM: 256 colours written as a pair (low byte, then high byte with bit 7 masked). The index wraps after colour 255.
+- OAM: 544 bytes, byte-addressed. The low table commits a pair when the odd byte is written. The high table is written directly.
+- Multiply: the 16-bit M7A and the 8-bit M7B give a signed 24-bit product, read from $2134–$2136.
+- Concepts: `pub(super)` limits a method to the parent module. `Option::take()` moves the pending byte out and leaves `None`. `to_le_bytes` and `from_le_bytes` split and join multi-byte values. `RangeInclusive::contains` replaces two comparisons.
+- ASSUMPTION: VMAIN bit 7 = 0 means step after the low write.
+- ASSUMPTION: VMAIN bits 3–2 (address remapping) are ignored.
+- ASSUMPTION: OAM byte addresses wrap at $220. OAMADDH bit 7 (priority rotation) is ignored.
+- ASSUMPTION: CGDATAREAD returns bit 7 of the high byte as 0, not open bus.
+- ASSUMPTION: INIDISP powers on as $80 (forced blank).
+- Not modelled yet: the OAM and VRAM write windows (the sheet allows OAM writes only in V-blank or forced blank, and writes are accepted now), VRAM reads ($2139/$213A), the $2137 latch, $213C–$213F, BG scroll combining, and the write-twice behaviour of mode 7 C/D/X/Y.
