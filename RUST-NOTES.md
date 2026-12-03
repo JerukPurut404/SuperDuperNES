@@ -185,3 +185,35 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
 - ASSUMPTION: every interrupt entry clears D and sets PB to 0. Pushes the B bit in emulation mode for BRK and COP only.
 - Vectors are from memory of the datasheet. Verify before milestone 4.
 - COP moved out of the unimplemented-opcode examples. WDM ($42) is the new example.
+
+## Milestone 4b: cartridge SRAM
+
+- **Enum variants that carry data.** `Region::Sram(u32)` holds the computed
+  offset inside the variant. A `match` pulls it out with
+  `Region::Sram(offset) => ...`. One value now answers both "where does this
+  address go" and "which byte within it".
+- **Listing every variant instead of `_`.** In `on_event`, the arm
+  `ScanlineStart | Hblank | Vblank => {}` means that adding a new `EventKind`
+  stops the build with E0004 until someone decides what it should do. A `_` arm
+  would swallow the new variant silently.
+- **`Option::map` with a closure.** The closure runs only when the value is
+  `Some`. It can read `self` because it borrows it just for the call.
+- **`map_or(default, f)`.** `parse_lorom(&self.rom).map_or(0, |h| h.sram_size_bytes)`
+  means "if there is no valid header, use 0; otherwise apply the closure". It
+  is shorter than writing out the `match`.
+- **`as` binds tighter than `%`.** `x as usize % n` is read as
+  `(x as usize) % n`. Use parentheses when the intent could be misread.
+- **`copy_from_slice` panics on a length mismatch.** `parse_state` therefore
+  checks the SRAM length first and returns `BadValue`. `commit_state` then
+  copies only after every check has passed. A panic in the middle of a load
+  would leave a half-loaded machine, so the two-phase pattern (check everything,
+  then change anything) matters here.
+- **`clippy::useless_vec`.** Clippy warns when a `vec![...]` is allocated only
+  to be borrowed as a slice. For a fixed size, an array literal `[...]` does the
+  same job without the heap allocation.
+- **`Result::expect` needs `Debug`.** On a failed `expect`, Rust prints the
+  error, so the error type must implement `Debug`. `StateError` derives it for
+  this reason.
+- **Frontend contract.** `load_rom` zeroes SRAM. The frontend must call
+  `load_sram` with the `.srm` bytes after loading a ROM, and it should check
+  the length, because `load_sram` rejects a mismatch.
