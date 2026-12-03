@@ -326,3 +326,5 @@ Known gaps:
 - Overshoot: the last instruction can finish past the target. The next target comes from the previous target, not from the clock, so overshoot does not accumulate. ASSUMPTION: overshoot stays under 100 master clocks. The test checks this bound, but the value is a guess, not a measurement. If the test flakes, revisit the bound.
 - `LINE_CLOCKS` (1364) and `FRAME_CLOCKS` (357,368) are copied into Python from `core/src/frame.rs`. ASSUMPTION: the copies match. Later, export them from the bindings instead of copying.
 - The tests use a 32 KB NOP ROM with a `JMP $8000` loop, so frames run without hitting an unimplemented opcode. The one exception is the WDM test, which deliberately uses `$42`.
+- The Python binding's write() goes through Machine::write, so a $420B write from Python runs DMA. tests/test_dma.py guards this path.
+
