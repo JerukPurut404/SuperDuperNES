@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod dma;
 pub mod frame;
 pub mod machine;
+pub mod ppu;
 pub mod scheduler;
 pub mod state;
 pub mod sysregs;

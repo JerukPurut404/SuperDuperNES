@@ -352,7 +352,11 @@ mod tests {
             assert_eq!(p.peek(addr), None, "write-only ${addr:04X} read a value");
         }
         for addr in [0x2137, 0x2139, 0x213A, 0x213C, 0x213D, 0x213E, 0x213F] {
-            assert_eq!(p.peek(addr), None, "deferred read ${addr:04X} should be open bus");
+            assert_eq!(
+                p.peek(addr),
+                None,
+                "deferred read ${addr:04X} should be open bus"
+            );
         }
     }
 
