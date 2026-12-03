@@ -1,15 +1,19 @@
-//! The SNES system bus: 24-bit address space, work RAM, cartridge ROM,
-//! cartridge SRAM, system registers at $4200-$421F, open-bus behavior, and the
+//! The SNES system bus: 24-bit address space, work RAM, the WRAM data port
+//! at $2180-$2183, cartridge ROM, cartridge SRAM, system registers at
+//! $4200-$421F, DMA registers at $4300-$437F, open-bus behavior, and the
 //! master-clock cost of every CPU access.
 //!
-//! Timing model for now: `read` and `write` add their cost to `clock`.
-//! `peek` and `peek_u16` are debugger-style reads that cost nothing.
+//! Timing model: `read` and `write` add their cost to `clock`. `peek` and
+//! `peek_u16` are debugger-style reads that cost nothing. DMA byte moves use
+//! `dma_a_read`, `dma_a_write`, `dma_b_read`, and `dma_b_write`. They have the
+//! same register effects as CPU accesses, but the caller charges the clock.
 
 pub mod crc;
 pub mod header;
 pub mod lorom;
 pub mod sram;
 
+use crate::dma::{Dma, DMA_FIRST, DMA_LAST, HDMAEN, MDMAEN};
 use crate::state::{StateError, StateReader, StateWriter};
 use crate::sysregs::{Requests, SysRegs};
 use crc::crc32;
@@ -17,6 +21,14 @@ use lorom::{access_cycles, decode, Region};
 
 pub const WRAM_SIZE: usize = 128 * 1024;
 const ADDRESS_MASK: u32 = 0x00FF_FFFF;
+
+/// WRAM data port: $2180 reads and writes WRAM; $2181-$2183 set a 17-bit address.
+const WMDATA: u16 = 0x2180;
+const WMADDL: u16 = 0x2181;
+const WMADDM: u16 = 0x2182;
+const WMADDH: u16 = 0x2183;
+/// Largest WRAM port address (17 bits).
+const WRAM_ADDR_MASK: u32 = 0x1_FFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenBusMode {
@@ -51,6 +63,7 @@ pub struct BusState {
     fast_rom: bool,
     open_bus_mode: OpenBusMode,
     open_bus: u8,
+    wram_addr: u32,
     wram: Vec<u8>,
     sram: Vec<u8>,
 }
@@ -58,14 +71,21 @@ pub struct BusState {
 pub struct Bus {
     /// Master-clock ticks spent on CPU bus accesses so far.
     pub clock: u64,
-    /// When true, banks $80-$FF use 6-cycle ROM timing (MEMSEL, $420D later).
+    /// When true, banks $80-$FF use 6-cycle ROM timing (combined with MEMSEL).
     pub fast_rom: bool,
     pub open_bus_mode: OpenBusMode,
     /// System registers at $4200-$421F. Public so the frame code can drive them.
     pub sysregs: SysRegs,
+    /// DMA channel registers and $420C. Public so the machine can run transfers.
+    pub dma: Dma,
+    /// Channels selected by $420B writes that have not started yet.
+    /// The machine takes this after each write.
+    dma_request: u8,
     /// Interrupt requests from register writes. `Machine` takes them after each access.
     pending: Requests,
     wram: Vec<u8>,
+    /// WRAM data port address (17 bits).
+    wram_addr: u32,
     /// Cartridge SRAM. Sized from the header by `load_rom`. Empty when the cartridge has none.
     sram: Vec<u8>,
     rom: Vec<u8>,
@@ -82,9 +102,12 @@ impl Bus {
             fast_rom: false,
             open_bus_mode: OpenBusMode::LastValue,
             sysregs: SysRegs::default(),
+            dma: Dma::default(),
+            dma_request: 0,
             pending: Requests::default(),
             // Allocated once here. Hot-path code never allocates.
             wram: vec![0; WRAM_SIZE],
+            wram_addr: 0,
             sram: Vec::new(),
             rom: Vec::new(),
             rom_crc: 0, // CRC-32 of an empty image
@@ -93,10 +116,14 @@ impl Bus {
     }
 
     /// Stores a ROM image. A 512-byte copier header is removed when present.
-    // Cartridge SRAM is zeroed and resized from the header. The frontend must
+    /// Resets system registers, DMA registers, and the WRAM port address.
+    /// Cartridge SRAM is zeroed and resized from the header. The frontend must
     /// call `load_sram` after this to restore a saved `.srm` file.
     pub fn load_rom(&mut self, image: &[u8]) {
-        self.sysregs = crate::sysregs::SysRegs::default();
+        self.sysregs = SysRegs::default();
+        self.dma = Dma::default();
+        self.dma_request = 0;
+        self.wram_addr = 0;
         self.rom = if image.len() % 1024 == 512 {
             image[512..].to_vec()
         } else {
@@ -138,16 +165,7 @@ impl Bus {
         let addr = addr & ADDRESS_MASK;
         let (bank, offset) = split(addr);
         self.clock += access_cycles(bank, offset, self.fast_rom && self.sysregs.memsel());
-        let found = match decode(bank, offset) {
-            // Some registers clear a flag when read, so this path needs &mut self.
-            Region::Io => self.sysregs.read(offset),
-            Region::Wram(_) | Region::Rom(_) | Region::Sram(_) | Region::OpenBus => {
-                self.lookup(bank, offset)
-            }
-        };
-        let value = found.unwrap_or_else(|| self.unmapped_value());
-        self.open_bus = value;
-        value
+        self.read_effect(bank, offset)
     }
 
     /// A CPU write: charges the access cost. Writes to ROM and unmapped space are dropped.
@@ -155,20 +173,39 @@ impl Bus {
         let addr = addr & ADDRESS_MASK;
         let (bank, offset) = split(addr);
         self.clock += access_cycles(bank, offset, self.fast_rom && self.sysregs.memsel());
+        self.write_effect(bank, offset, value);
+    }
+
+    /// DMA read on the A-bus side. Same effects as a CPU read; no clock charge.
+    pub fn dma_a_read(&mut self, addr: u32) -> u8 {
+        let (bank, offset) = split(addr & ADDRESS_MASK);
+        self.read_effect(bank, offset)
+    }
+
+    /// DMA write on the A-bus side. Same effects as a CPU write; no clock charge.
+    pub fn dma_a_write(&mut self, addr: u32, value: u8) {
+        let (bank, offset) = split(addr & ADDRESS_MASK);
+        self.write_effect(bank, offset, value);
+    }
+
+    /// DMA read from the B-bus ($2100-$21FF). No clock charge.
+    /// Unhandled B-bus registers return open bus until the PPU and APU exist.
+    pub fn dma_b_read(&mut self, reg: u16) -> u8 {
+        let found = self.io_read(reg);
+        let value = found.unwrap_or_else(|| self.unmapped_value());
         self.open_bus = value;
-        match decode(bank, offset) {
-            Region::Wram(index) => self.wram[index as usize] = value,
-            Region::Sram(linear) => {
-                if let Some(slot) = self.sram_slot(linear) {
-                    self.sram[slot] = value;
-                }
-            }
-            Region::Io => {
-                let requests = self.sysregs.write(offset, value);
-                self.pending = self.pending.merge(requests);
-            }
-            Region::Rom(_) | Region::OpenBus => {}
-        }
+        value
+    }
+
+    /// DMA write to the B-bus ($2100-$21FF). No clock charge.
+    pub fn dma_b_write(&mut self, reg: u16, value: u8) {
+        self.open_bus = value;
+        self.io_write(reg, value);
+    }
+
+    /// Returns the channels selected by $420B writes since the last call, and clears them.
+    pub fn take_dma_request(&mut self) -> u8 {
+        std::mem::take(&mut self.dma_request)
     }
 
     /// Returns the interrupt requests raised since the last call, and clears them.
@@ -190,6 +227,83 @@ impl Bus {
         u16::from_le_bytes([lo, hi])
     }
 
+    /// Runs the effects of a read (side effects included) and updates the open-bus latch.
+    fn read_effect(&mut self, bank: u8, offset: u16) -> u8 {
+        let found = match decode(bank, offset) {
+            // Some registers clear a flag when read, so this path needs &mut self.
+            Region::Io => self.io_read(offset),
+            Region::Wram(_) | Region::Rom(_) | Region::Sram(_) | Region::OpenBus => {
+                self.lookup(bank, offset)
+            }
+        };
+        let value = found.unwrap_or_else(|| self.unmapped_value());
+        self.open_bus = value;
+        value
+    }
+
+    /// Runs the effects of a write and updates the open-bus latch.
+    fn write_effect(&mut self, bank: u8, offset: u16, value: u8) {
+        self.open_bus = value;
+        match decode(bank, offset) {
+            Region::Wram(index) => self.wram[index as usize] = value,
+            Region::Sram(linear) => {
+                if let Some(slot) = self.sram_slot(linear) {
+                    self.sram[slot] = value;
+                }
+            }
+            Region::Io => self.io_write(offset, value),
+            Region::Rom(_) | Region::OpenBus => {}
+        }
+    }
+
+    /// Register reads in $2000-$5FFF. None means open bus.
+    fn io_read(&mut self, offset: u16) -> Option<u8> {
+        match offset {
+            WMDATA => Some(self.wram_port_read()),
+            DMA_FIRST..=DMA_LAST => self.dma.read(offset),
+            _ => self.sysregs.read(offset),
+        }
+    }
+
+    /// Register writes in $2000-$5FFF.
+    fn io_write(&mut self, offset: u16, value: u8) {
+        match offset {
+            WMDATA => self.wram_port_write(value),
+            WMADDL => self.wram_addr = (self.wram_addr & 0x1_FF00) | u32::from(value),
+            WMADDM => self.wram_addr = (self.wram_addr & 0x1_00FF) | (u32::from(value) << 8),
+            WMADDH => self.wram_addr = (self.wram_addr & 0x0_FFFF) | (u32::from(value & 1) << 16),
+            MDMAEN => self.dma_request |= value,
+            HDMAEN => self.dma.hdmaen = value,
+            DMA_FIRST..=DMA_LAST => self.dma.write(offset, value),
+            _ => {
+                let requests = self.sysregs.write(offset, value);
+                self.pending = self.pending.merge(requests);
+            }
+        }
+    }
+
+    /// Register values in $2000-$5FFF without side effects.
+    fn io_peek(&self, offset: u16) -> Option<u8> {
+        match offset {
+            WMDATA => Some(self.wram[self.wram_addr as usize]),
+            DMA_FIRST..=DMA_LAST => self.dma.read(offset),
+            _ => self.sysregs.peek(offset),
+        }
+    }
+
+    /// $2180 read: returns the byte at the port address, then advances it.
+    fn wram_port_read(&mut self) -> u8 {
+        let value = self.wram[self.wram_addr as usize];
+        self.wram_addr = (self.wram_addr + 1) & WRAM_ADDR_MASK;
+        value
+    }
+
+    /// $2180 write: stores the byte at the port address, then advances it.
+    fn wram_port_write(&mut self, value: u8) {
+        self.wram[self.wram_addr as usize] = value;
+        self.wram_addr = (self.wram_addr + 1) & WRAM_ADDR_MASK;
+    }
+
     /// Returns the byte stored at this bank and offset, or None if nothing answers.
     fn lookup(&self, bank: u8, offset: u16) -> Option<u8> {
         match decode(bank, offset) {
@@ -202,7 +316,7 @@ impl Bus {
                 }
             }
             Region::Sram(linear) => self.sram_slot(linear).map(|slot| self.sram[slot]),
-            Region::Io => self.sysregs.peek(offset),
+            Region::Io => self.io_peek(offset),
             Region::OpenBus => None,
         }
     }
@@ -229,6 +343,7 @@ impl Bus {
         out.put_bool(self.fast_rom);
         out.put_u8(self.open_bus_mode.to_u8());
         out.put_u8(self.open_bus);
+        out.put_u32(self.wram_addr);
         out.put_u32(self.rom.len() as u32);
         out.put_u32(self.rom_crc);
         out.put_bytes(&self.wram);
@@ -242,6 +357,10 @@ impl Bus {
         let fast_rom = input.get_bool()?;
         let open_bus_mode = OpenBusMode::from_u8(input.get_u8()?)?;
         let open_bus = input.get_u8()?;
+        let wram_addr = input.get_u32()?;
+        if wram_addr > WRAM_ADDR_MASK {
+            return Err(StateError::BadValue);
+        }
 
         // Save states do not contain the ROM. The loaded ROM must have the same
         // length and the same CRC-32 as the one that was saved.
@@ -266,6 +385,7 @@ impl Bus {
             fast_rom,
             open_bus_mode,
             open_bus,
+            wram_addr,
             wram,
             sram,
         })
@@ -277,6 +397,7 @@ impl Bus {
         self.fast_rom = state.fast_rom;
         self.open_bus_mode = state.open_bus_mode;
         self.open_bus = state.open_bus;
+        self.wram_addr = state.wram_addr;
         // copy_from_slice reuses the existing buffers instead of allocating.
         // parse_state guarantees both lengths match.
         self.wram.copy_from_slice(&state.wram);
@@ -338,6 +459,44 @@ mod tests {
         let mut bus = Bus::new();
         bus.write(0x00_2000, 0x77);
         assert_eq!(bus.peek(0x7E_2000), 0);
+    }
+
+    #[test]
+    fn wram_port_read_advances_and_peek_does_not() {
+        let mut bus = Bus::new();
+        bus.write(0x7E_0000, 0x11);
+        bus.write(0x7E_0001, 0x22);
+        assert_eq!(bus.peek(0x00_2180), 0x11);
+        assert_eq!(bus.peek(0x00_2180), 0x11);
+        assert_eq!(bus.read(0x00_2180), 0x11);
+        assert_eq!(bus.read(0x00_2180), 0x22);
+    }
+
+    #[test]
+    fn wram_port_address_is_17_bits_and_wraps() {
+        let mut bus = Bus::new();
+        bus.write(0x00_2181, 0xFF);
+        bus.write(0x00_2182, 0xFF);
+        bus.write(0x00_2183, 0x03); // only bit 0 counts
+        assert_eq!(bus.wram_addr, 0x1_FFFF);
+        bus.write(0x00_2180, 0xAB);
+        assert_eq!(bus.peek(0x7F_FFFF), 0xAB);
+        assert_eq!(bus.wram_addr, 0);
+    }
+
+    #[test]
+    fn wram_port_address_survives_a_bus_state_round_trip() {
+        let mut a = Bus::new();
+        a.write(0x00_2181, 0x34);
+        a.write(0x00_2182, 0x12);
+        let mut w = StateWriter::new();
+        a.save(&mut w);
+
+        let mut b = Bus::new();
+        let mut r = StateReader::new(w.into_bytes());
+        let state = b.parse_state(&mut r).expect("state should parse");
+        b.commit_state(state);
+        assert_eq!(b.wram_addr, 0x1234);
     }
 
     #[test]

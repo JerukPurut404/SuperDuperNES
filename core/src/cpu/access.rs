@@ -1,10 +1,13 @@
-//! Costed CPU bus access. Every CPU read, write, fetch, and internal cycle
-//! goes through these methods, so the clock advances and due events are
-//! serviced at the access that crosses them, not at the end of the instruction.
+//! Costed CPU bus access, plus the DMA driver. Every CPU read, write, fetch,
+//! and internal cycle goes through these methods, so the clock advances and
+//! due events are serviced at the access that crosses them, not at the end
+//! of the instruction.
 //!
 //! This is an `impl Machine` block in its own module. Rust lets one crate
-//! spread a type's methods across several modules, so machine.rs is untouched.
+//! spread a type's methods across several modules, so machine.rs is untouched
+//! by the bus logic.
 
+use crate::dma::{channels_in, ByteMove, Transfer, BYTE_CLOCKS, CHANNEL_SETUP_CLOCKS};
 use crate::machine::Machine;
 use crate::scheduler::EventKind;
 use crate::sysregs::Requests;
@@ -19,10 +22,12 @@ impl Machine {
         value
     }
 
-    /// Costed write of one byte.
+    /// Costed write of one byte. A $420B write runs the DMA it selects, and the
+    /// CPU waits until that DMA finishes.
     pub fn write(&mut self, addr: u32, value: u8) {
         self.bus.write(addr & ADDR_MASK, value);
         self.service_events();
+        self.run_pending_dma();
     }
 
     /// Costed 16-bit read, little-endian: two byte accesses.
@@ -101,6 +106,46 @@ impl Machine {
             EventKind::Vblank => self.on_vblank(),
         }
     }
+
+    /// Runs the channels selected by $420B writes. The CPU does not run
+    /// meanwhile, but the clock does, and events fire between bytes.
+    ///
+    /// The loop takes requests again after each round, so a $420B write made
+    /// by a DMA byte starts its own transfer once the current one finishes.
+    fn run_pending_dma(&mut self) {
+        loop {
+            let mask = self.bus.take_dma_request();
+            if mask == 0 {
+                break;
+            }
+            for index in channels_in(mask) {
+                self.run_channel(index);
+            }
+        }
+    }
+
+    /// Runs one channel to completion. Each byte: advance the clock (firing due
+    /// events), move the byte, then service anything the move raised.
+    fn run_channel(&mut self, index: usize) {
+        self.idle(CHANNEL_SETUP_CLOCKS);
+        let mut transfer = Transfer::start(&self.bus.dma.channels[index]);
+        while let Some(byte) = transfer.step() {
+            self.idle(BYTE_CLOCKS);
+            self.move_dma_byte(byte);
+            self.service_events();
+        }
+        transfer.finish(&mut self.bus.dma.channels[index]);
+    }
+
+    fn move_dma_byte(&mut self, byte: ByteMove) {
+        if byte.a_to_b {
+            let value = self.bus.dma_a_read(byte.a_address);
+            self.bus.dma_b_write(byte.b_address, value);
+        } else {
+            let value = self.bus.dma_b_read(byte.b_address);
+            self.bus.dma_a_write(byte.a_address, value);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -164,5 +209,116 @@ mod tests {
         assert!(!m.cpu.irq_pending);
         m.idle(1);
         assert!(m.cpu.irq_pending);
+    }
+
+    /// A 32 KB ROM with no valid header, so it runs as SlowROM with no SRAM.
+    fn test_rom() -> Vec<u8> {
+        (0..0x8000u32).map(|i| (i as u8) ^ 0x5A).collect()
+    }
+
+    /// Channel 0: control, B-bus low byte (the register is $21xx), A-bus bank
+    /// and address, and byte count. Written through the CPU path.
+    fn setup_channel0(
+        m: &mut Machine,
+        control: u8,
+        b_low: u8,
+        a_bank: u8,
+        a_addr: u16,
+        count: u16,
+    ) {
+        let [a_lo, a_hi] = a_addr.to_le_bytes();
+        let [c_lo, c_hi] = count.to_le_bytes();
+        m.write(0x00_4300, control);
+        m.write(0x00_4301, b_low);
+        m.write(0x00_4302, a_lo);
+        m.write(0x00_4303, a_hi);
+        m.write(0x00_4304, a_bank);
+        m.write(0x00_4305, c_lo);
+        m.write(0x00_4306, c_hi);
+    }
+
+    #[test]
+    fn dma_copies_rom_bytes_into_wram_through_the_port() {
+        let mut m = Machine::new();
+        let rom = test_rom();
+        m.load_rom(&rom);
+        // A-to-B, mode 0, B=$2180 (WMDATA), source $00:8000, 4 bytes.
+        setup_channel0(&mut m, 0x00, 0x80, 0x00, 0x8000, 4);
+        m.write(0x00_420B, 0x01);
+        for (i, &expected) in rom.iter().enumerate().take(4) {
+            assert_eq!(m.bus.peek(0x7E_0000 + i as u32), expected);
+        }
+    }
+
+    #[test]
+    fn dma_takes_setup_plus_eight_clocks_per_byte() {
+        let mut m = Machine::new();
+        m.load_rom(&test_rom());
+        setup_channel0(&mut m, 0x00, 0x80, 0x00, 0x8000, 4);
+        let before = m.clock();
+        m.write(0x00_420B, 0x01);
+        // The $420B write itself costs 6 (system register region).
+        assert_eq!(
+            m.clock() - before,
+            6 + CHANNEL_SETUP_CLOCKS + 4 * BYTE_CLOCKS
+        );
+    }
+
+    #[test]
+    fn two_channels_run_in_order_and_registers_are_written_back() {
+        let mut m = Machine::new();
+        let rom = test_rom();
+        m.load_rom(&rom);
+        setup_channel0(&mut m, 0x00, 0x80, 0x00, 0x8000, 2);
+        // Channel 1: A-to-B, B=$2180, source $00:8002, 1 byte.
+        m.write(0x00_4310, 0x00);
+        m.write(0x00_4311, 0x80);
+        m.write(0x00_4312, 0x02);
+        m.write(0x00_4313, 0x80);
+        m.write(0x00_4314, 0x00);
+        m.write(0x00_4315, 0x01);
+        m.write(0x00_4316, 0x00);
+
+        let before = m.clock();
+        m.write(0x00_420B, 0b0000_0011);
+        let expected =
+            6 + (CHANNEL_SETUP_CLOCKS + 2 * BYTE_CLOCKS) + (CHANNEL_SETUP_CLOCKS + BYTE_CLOCKS);
+        assert_eq!(m.clock() - before, expected);
+
+        // Channel 0 wrote ROM bytes 0 and 1; channel 1 wrote byte 2 after them.
+        assert_eq!(m.bus.peek(0x7E_0000), rom[0]);
+        assert_eq!(m.bus.peek(0x7E_0001), rom[1]);
+        assert_eq!(m.bus.peek(0x7E_0002), rom[2]);
+        // Both channels finished: source advanced, count is zero.
+        assert_eq!(m.bus.peek(0x00_4302), 0x02);
+        assert_eq!(m.bus.peek(0x00_4305), 0x00);
+        assert_eq!(m.bus.peek(0x00_4313), 0x80);
+        assert_eq!(m.bus.peek(0x00_4315), 0x00);
+    }
+
+    #[test]
+    fn b_to_a_copies_from_the_wram_port_into_wram() {
+        let mut m = Machine::new();
+        let data = [7u8, 8, 9, 10];
+        for (i, &v) in data.iter().enumerate() {
+            m.write(0x7E_0000 + i as u32, v);
+        }
+        // B-to-A, B=$2180 (WMDATA), destination $7E:0100, 4 bytes.
+        setup_channel0(&mut m, 0x80, 0x80, 0x7E, 0x0100, 4);
+        m.write(0x00_420B, 0x01);
+        for (i, &v) in data.iter().enumerate() {
+            assert_eq!(m.bus.peek(0x7E_0100 + i as u32), v);
+        }
+    }
+
+    #[test]
+    fn hdmaen_is_stored_and_does_not_start_a_transfer() {
+        let mut m = Machine::new();
+        m.load_rom(&test_rom());
+        setup_channel0(&mut m, 0x00, 0x80, 0x00, 0x8000, 4);
+        let before = m.clock();
+        m.write(0x00_420C, 0x01);
+        assert_eq!(m.clock() - before, 6);
+        assert_eq!(m.bus.dma.hdmaen, 0x01);
     }
 }

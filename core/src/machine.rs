@@ -105,6 +105,10 @@ impl Machine {
         self.bus.sysregs.save(&mut sys);
         out.put_chunk(*b"SREG", &sys.into_bytes());
 
+        let mut dma = StateWriter::new();
+        self.bus.dma.save(&mut dma);
+        out.put_chunk(*b"DMA ", &dma.into_bytes());
+
         let mut sched = StateWriter::new();
         self.scheduler.save(&mut sched);
         out.put_chunk(*b"SCHD", &sched.into_bytes());
@@ -136,6 +140,9 @@ impl Machine {
         let mut sys_in = input.get_chunk(*b"SREG")?;
         let sysregs = SysRegs::parse(&mut sys_in)?;
 
+        let mut dma_in = input.get_chunk(*b"DMA ")?;
+        let dma = crate::dma::Dma::parse(&mut dma_in)?;
+
         let mut sched_in = input.get_chunk(*b"SCHD")?;
         let mut scheduler = Scheduler::default();
         scheduler.load(&mut sched_in)?;
@@ -144,6 +151,7 @@ impl Machine {
         self.cpu = cpu;
         self.bus.commit_state(bus);
         self.bus.sysregs = sysregs;
+        self.bus.dma = dma;
         self.scheduler = scheduler;
         Ok(())
     }

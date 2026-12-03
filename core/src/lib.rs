@@ -7,6 +7,7 @@
 
 pub mod bus;
 pub mod cpu;
+pub mod dma;
 pub mod frame;
 pub mod machine;
 pub mod scheduler;

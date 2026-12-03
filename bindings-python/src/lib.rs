@@ -90,7 +90,7 @@ impl PyMachine {
     }
 
     fn write(&mut self, addr: u32, value: u8) {
-        self.inner.bus.write(addr, value);
+        self.inner.write(addr, value);
     }
 
     fn clock(&self) -> u64 {
