@@ -4,9 +4,11 @@
 //! Timing model for now: `read` and `write` add their cost to `clock`.
 //! `peek` and `peek_u16` are debugger-style reads that cost nothing.
 
+pub mod crc;
 pub mod lorom;
 
 use crate::state::{StateError, StateReader, StateWriter};
+use crc::crc32;
 use lorom::{access_cycles, decode, Region};
 
 pub const WRAM_SIZE: usize = 128 * 1024;
@@ -37,6 +39,17 @@ impl OpenBusMode {
     }
 }
 
+/// Bus state decoded from a save state but not yet applied. Holding it as a
+/// separate value lets `Machine::load_state` check everything before changing anything.
+#[derive(Debug)]
+pub struct BusState {
+    clock: u64,
+    fast_rom: bool,
+    open_bus_mode: OpenBusMode,
+    open_bus: u8,
+    wram: Vec<u8>,
+}
+
 pub struct Bus {
     /// Master-clock ticks spent on CPU bus accesses so far.
     pub clock: u64,
@@ -45,6 +58,9 @@ pub struct Bus {
     pub open_bus_mode: OpenBusMode,
     wram: Vec<u8>,
     rom: Vec<u8>,
+    /// CRC-32 of `rom` after the copier header is removed. Saved in states to
+    /// confirm the same ROM is loaded.
+    rom_crc: u32,
     open_bus: u8,
 }
 
@@ -57,6 +73,7 @@ impl Bus {
             // Allocated once here. Hot-path code never allocates.
             wram: vec![0; WRAM_SIZE],
             rom: Vec::new(),
+            rom_crc: 0, // CRC-32 of an empty image
             open_bus: 0,
         }
     }
@@ -68,10 +85,16 @@ impl Bus {
         } else {
             image.to_vec()
         };
+        self.rom_crc = crc32(&self.rom);
     }
 
     pub fn rom_len(&self) -> usize {
         self.rom.len()
+    }
+
+    /// CRC-32 of the ROM data, with any copier header removed.
+    pub fn rom_crc(&self) -> u32 {
+        self.rom_crc
     }
 
     /// A CPU read: charges the access cost and updates the open-bus latch.
@@ -139,22 +162,43 @@ impl Bus {
         out.put_u8(self.open_bus_mode.to_u8());
         out.put_u8(self.open_bus);
         out.put_u32(self.rom.len() as u32);
+        out.put_u32(self.rom_crc);
         out.put_bytes(&self.wram);
     }
 
-    pub fn load(&mut self, input: &mut StateReader) -> Result<(), StateError> {
-        self.clock = input.get_u64()?;
-        self.fast_rom = input.get_bool()?;
-        self.open_bus_mode = OpenBusMode::from_u8(input.get_u8()?)?;
-        self.open_bus = input.get_u8()?;
-        // Save states do not contain the ROM, so the loaded ROM must be the same size.
+    /// Phase 1 of loading: decodes and checks the bus chunk. Changes nothing.
+    pub fn parse_state(&self, input: &mut StateReader) -> Result<BusState, StateError> {
+        let clock = input.get_u64()?;
+        let fast_rom = input.get_bool()?;
+        let open_bus_mode = OpenBusMode::from_u8(input.get_u8()?)?;
+        let open_bus = input.get_u8()?;
+
+        // Save states do not contain the ROM. The loaded ROM must have the same
+        // length and the same CRC-32 as the one that was saved.
         let rom_len = input.get_u32()? as usize;
-        if rom_len != self.rom.len() {
+        let rom_crc = input.get_u32()?;
+        if rom_len != self.rom.len() || rom_crc != self.rom_crc {
             return Err(StateError::RomMismatch);
         }
+
         let wram = input.get_bytes(WRAM_SIZE)?;
-        self.wram.copy_from_slice(&wram);
-        Ok(())
+        Ok(BusState {
+            clock,
+            fast_rom,
+            open_bus_mode,
+            open_bus,
+            wram,
+        })
+    }
+
+    /// Phase 2 of loading: copies a parsed state in. Cannot fail.
+    pub fn commit_state(&mut self, state: BusState) {
+        self.clock = state.clock;
+        self.fast_rom = state.fast_rom;
+        self.open_bus_mode = state.open_bus_mode;
+        self.open_bus = state.open_bus;
+        // copy_from_slice reuses the existing 128 KB buffer instead of allocating.
+        self.wram.copy_from_slice(&state.wram);
     }
 }
 
@@ -225,6 +269,19 @@ mod tests {
         bus.load_rom(&image);
         assert_eq!(bus.rom_len(), 0x10000);
         assert_eq!(bus.peek(0x00_8100), 0x01);
+    }
+
+    #[test]
+    fn crc_ignores_copier_header() {
+        let plain = sample_rom();
+        let mut headered = vec![0xEEu8; 512];
+        headered.extend(&plain);
+
+        let mut a = Bus::new();
+        a.load_rom(&plain);
+        let mut b = Bus::new();
+        b.load_rom(&headered);
+        assert_eq!(a.rom_crc(), b.rom_crc());
     }
 
     #[test]

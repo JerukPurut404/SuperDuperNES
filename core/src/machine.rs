@@ -2,6 +2,10 @@
 //!
 //! Milestone 1: `idle` is the only way to advance time, because there is no
 //! CPU stepping yet. Events fire in order as the clock passes them.
+//!
+//! Save states load in two phases. Every chunk is first decoded into staging
+//! values. Only when all of them succeed are the live components replaced, so
+//! a bad state never leaves the machine half-loaded.
 
 use crate::bus::Bus;
 use crate::cpu::Cpu;
@@ -74,8 +78,7 @@ impl Machine {
         out.into_bytes()
     }
 
-    /// Not transactional yet. A failed load can leave the machine partly updated.
-    /// Fixing that needs a staging copy (see README, open questions).
+    /// Loads a save state. If this returns an error, the machine is unchanged.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), StateError> {
         let mut input = StateReader::new(data.to_vec());
         let magic = input.get_bytes(STATE_MAGIC.len())?;
@@ -87,12 +90,25 @@ impl Machine {
             return Err(StateError::UnsupportedVersion(version));
         }
 
-        let mut cpu = input.get_chunk(*b"CPU ")?;
-        self.cpu.load(&mut cpu)?;
-        let mut bus = input.get_chunk(*b"BUS ")?;
-        self.bus.load(&mut bus)?;
-        let mut sched = input.get_chunk(*b"SCHD")?;
-        self.scheduler.load(&mut sched)?;
+        // Phase 1: decode everything into staging values. `self` is not touched.
+        // Any `?` here returns early, and the machine keeps its old state.
+        // The staging CPU and scheduler start from fresh values and are only
+        // assigned to the machine in phase 2.
+        let mut cpu_in = input.get_chunk(*b"CPU ")?;
+        let mut cpu = Cpu::power_on();
+        cpu.load(&mut cpu_in)?;
+
+        let mut bus_in = input.get_chunk(*b"BUS ")?;
+        let bus = self.bus.parse_state(&mut bus_in)?;
+
+        let mut sched_in = input.get_chunk(*b"SCHD")?;
+        let mut scheduler = Scheduler::default();
+        scheduler.load(&mut sched_in)?;
+
+        // Phase 2: commit. Nothing below returns an error.
+        self.cpu = cpu;
+        self.bus.commit_state(bus);
+        self.scheduler = scheduler;
         Ok(())
     }
 }
@@ -136,5 +152,35 @@ mod tests {
         let mut m = Machine::new();
         let result = m.load_state(b"NOTASTATE_AT_ALL_______");
         assert_eq!(result, Err(StateError::InvalidMagic));
+    }
+
+    #[test]
+    fn load_rejects_a_different_rom_of_the_same_size() {
+        let mut a = Machine::new();
+        a.load_rom(&vec![0x11; 0x8000]);
+        let blob = a.save_state();
+
+        let mut b = Machine::new();
+        b.load_rom(&vec![0x22; 0x8000]);
+        assert_eq!(b.load_state(&blob), Err(StateError::RomMismatch));
+    }
+
+    #[test]
+    fn failed_load_leaves_machine_unchanged() {
+        let mut source = Machine::new();
+        source.bus.write(0x7E_0042, 0x99);
+        source.idle(1234);
+        let blob = source.save_state();
+        // Cut the last byte of the scheduler chunk. The CPU and BUS chunks
+        // still parse, so this checks that they are not applied on failure.
+        let truncated = &blob[..blob.len() - 1];
+
+        let mut target = Machine::new();
+        target.bus.write(0x7E_0042, 0x11);
+        target.idle(55);
+        let before = target.save_state();
+
+        assert_eq!(target.load_state(truncated), Err(StateError::Truncated));
+        assert_eq!(target.save_state(), before);
     }
 }
