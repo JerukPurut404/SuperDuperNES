@@ -9,6 +9,7 @@
 //! a bad state never leaves the machine half-loaded.
 
 use crate::bus::Bus;
+use crate::cpu::instructions::Unimplemented;
 use crate::cpu::Cpu;
 use crate::scheduler::{EventKind, Scheduler};
 use crate::state::{StateError, StateReader, StateWriter, STATE_MAGIC, STATE_VERSION};
@@ -49,6 +50,21 @@ impl Machine {
         }
         self.bus.sysregs.set_buttons(pad, bits);
         true
+    }
+
+    /// Runs CPU instructions until the master clock reaches `target`. Returns
+    /// the number of clocks run. The last instruction can finish past `target`,
+    /// so the clock may overshoot by up to one instruction. Callers should pass
+    /// absolute targets (for example, `frame_start + FRAME_CLOCKS`) so the
+    /// overshoot does not add up across calls.
+    pub fn run_until(&mut self, target: u64) -> Result<u64, Unimplemented> {
+        let start = self.clock();
+        while self.clock() < target {
+            let before = self.clock();
+            self.step()?;
+            debug_assert!(self.clock() > before, "step must advance the clock");
+        }
+        Ok(self.clock() - start)
     }
 
     /// Advances the clock by `cycles` with no CPU activity. Returns the events

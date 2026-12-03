@@ -110,6 +110,16 @@ impl PyMachine {
         Ok(self.inner.clock() - before)
     }
 
+    /// Runs until the master clock reaches `target`. Returns the clocks run.
+    fn run_until(&mut self, target: u64) -> PyResult<u64> {
+        self.inner.run_until(target).map_err(|e| {
+            PyNotImplementedError::new_err(format!(
+                "opcode ${:02X} at ${:06X} is not implemented yet",
+                e.opcode, e.address
+            ))
+        })
+    }
+
     /// Schedule an event at a master-clock time.
     /// `kind` is a name ("scanline", "hblank", "vblank", "nmi", "irq")
     /// or a number (0 scanline, 1 hblank, 2 vblank, 3 nmi, 4 irq).
