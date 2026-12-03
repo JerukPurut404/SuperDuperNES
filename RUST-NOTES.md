@@ -109,3 +109,11 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
 - clippy::useless_conversion on PyMachine (bindings-python): PyO3 0.22's
   #[pymethods] macro inserts PyErr -> PyErr conversions. Not our code.
   Revisit when PyO3 is upgraded.
+
+## Unverified (check against a reference before relying on them)
+- Internal cycles cost the program-region speed (cpu/access.rs, internal_cycle).
+- Emulation-mode pointer wrap for (dp), (dp,X), (dp),Y when DL = 0 (cpu/addressing.rs).
+- [dp] long pointers currently wrap inside the page in emulation mode. Not sure hardware does this.
+- Decimal ADC: V is the signed-overflow formula applied to the decimal result.
+- Decimal SBC: V comes from the binary subtraction.
+- Decimal N and Z come from the decimal result (65C02/65816 behaviour, as I recall it).
