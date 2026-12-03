@@ -169,6 +169,11 @@ impl PyMachine {
         }
     }
 
+    /// Starts the scanline and frame clock. Call once after load_rom.
+    fn start_video(&mut self) {
+        self.inner.start_video();
+    }
+
     fn load_state(&mut self, data: &[u8]) -> PyResult<()> {
         self.inner
             .load_state(data)

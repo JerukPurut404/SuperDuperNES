@@ -1,5 +1,6 @@
 //! The SNES system bus: 24-bit address space, work RAM, cartridge ROM,
-//! cartridge SRAM, open-bus behavior, and the master-clock cost of every CPU access.
+//! cartridge SRAM, system registers at $4200-$421F, open-bus behavior, and the
+//! master-clock cost of every CPU access.
 //!
 //! Timing model for now: `read` and `write` add their cost to `clock`.
 //! `peek` and `peek_u16` are debugger-style reads that cost nothing.
@@ -10,6 +11,7 @@ pub mod lorom;
 pub mod sram;
 
 use crate::state::{StateError, StateReader, StateWriter};
+use crate::sysregs::{Requests, SysRegs};
 use crc::crc32;
 use lorom::{access_cycles, decode, Region};
 
@@ -59,6 +61,10 @@ pub struct Bus {
     /// When true, banks $80-$FF use 6-cycle ROM timing (MEMSEL, $420D later).
     pub fast_rom: bool,
     pub open_bus_mode: OpenBusMode,
+    /// System registers at $4200-$421F. Public so the frame code can drive them.
+    pub sysregs: SysRegs,
+    /// Interrupt requests from register writes. `Machine` takes them after each access.
+    pending: Requests,
     wram: Vec<u8>,
     /// Cartridge SRAM. Sized from the header by `load_rom`. Empty when the cartridge has none.
     sram: Vec<u8>,
@@ -75,6 +81,8 @@ impl Bus {
             clock: 0,
             fast_rom: false,
             open_bus_mode: OpenBusMode::LastValue,
+            sysregs: SysRegs::default(),
+            pending: Requests::default(),
             // Allocated once here. Hot-path code never allocates.
             wram: vec![0; WRAM_SIZE],
             sram: Vec::new(),
@@ -128,9 +136,14 @@ impl Bus {
         let addr = addr & ADDRESS_MASK;
         let (bank, offset) = split(addr);
         self.clock += access_cycles(bank, offset, self.fast_rom);
-        let value = self
-            .lookup(bank, offset)
-            .unwrap_or_else(|| self.unmapped_value());
+        let found = match decode(bank, offset) {
+            // Some registers clear a flag when read, so this path needs &mut self.
+            Region::Io => self.sysregs.read(offset),
+            Region::Wram(_) | Region::Rom(_) | Region::Sram(_) | Region::OpenBus => {
+                self.lookup(bank, offset)
+            }
+        };
+        let value = found.unwrap_or_else(|| self.unmapped_value());
         self.open_bus = value;
         value
     }
@@ -148,8 +161,17 @@ impl Bus {
                     self.sram[slot] = value;
                 }
             }
-            Region::Rom(_) | Region::Io | Region::OpenBus => {}
+            Region::Io => {
+                let requests = self.sysregs.write(offset, value);
+                self.pending = self.pending.merge(requests);
+            }
+            Region::Rom(_) | Region::OpenBus => {}
         }
+    }
+
+    /// Returns the interrupt requests raised since the last call, and clears them.
+    pub fn take_requests(&mut self) -> Requests {
+        std::mem::take(&mut self.pending)
     }
 
     /// Side-effect-free read for debuggers and reset vectors.
@@ -178,7 +200,8 @@ impl Bus {
                 }
             }
             Region::Sram(linear) => self.sram_slot(linear).map(|slot| self.sram[slot]),
-            Region::Io | Region::OpenBus => None,
+            Region::Io => self.sysregs.peek(offset),
+            Region::OpenBus => None,
         }
     }
 
@@ -480,5 +503,16 @@ mod tests {
         let data = [0x55u8; 8 * 1024];
         assert!(bus.load_sram(&data));
         assert_eq!(bus.peek(0x70_0000), 0x55);
+    }
+
+    #[test]
+    fn system_registers_route_through_the_bus() {
+        let mut bus = Bus::new();
+        let _ = bus.sysregs.on_vblank_start();
+        bus.write(0x00_4200, 0x80); // NMI enable while the vblank flag is set
+        assert!(bus.take_requests().nmi);
+        assert_eq!(bus.take_requests(), Requests::default());
+        assert_eq!(bus.read(0x80_4210), 0x82); // bank $80 mirror, flag and CPU version
+        assert_eq!(bus.read(0x00_4210), 0x02); // the first read cleared the flag
     }
 }

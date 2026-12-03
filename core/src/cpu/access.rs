@@ -7,6 +7,7 @@
 
 use crate::machine::Machine;
 use crate::scheduler::EventKind;
+use crate::sysregs::Requests;
 
 const ADDR_MASK: u32 = 0x00FF_FFFF;
 
@@ -68,21 +69,36 @@ impl Machine {
         self.service_events();
     }
 
-    /// Fires every event whose time has arrived. Called after each costed access.
+    /// Delivers interrupt requests from registers, then fires every due event.
+    /// Called after each costed access.
     pub(crate) fn service_events(&mut self) {
+        let requests = self.bus.take_requests();
+        self.apply_requests(requests);
         let now = self.bus.clock;
         while let Some((at, kind)) = self.scheduler.pop_due(now) {
             self.on_event(at, kind);
         }
     }
 
-    /// Handles one due event. Milestone 2 has no consumers yet, so this is the
-    /// dispatch point where PPU, DMA, and IRQ will attach later.
-    fn on_event(&mut self, _at: u64, kind: EventKind) {
+    /// Asserts the interrupt lines a register write or video event requested.
+    pub(crate) fn apply_requests(&mut self, requests: Requests) {
+        if requests.nmi {
+            self.cpu.nmi_pending = true;
+        }
+        if requests.irq {
+            self.cpu.irq_pending = true;
+        }
+    }
+
+    /// Handles one due event. `at` is the time the event was scheduled for,
+    /// which can be earlier than the clock when one access crosses several events.
+    pub(crate) fn on_event(&mut self, at: u64, kind: EventKind) {
         match kind {
             EventKind::Nmi => self.cpu.nmi_pending = true,
             EventKind::Irq => self.cpu.irq_pending = true,
-            EventKind::ScanlineStart | EventKind::Hblank | EventKind::Vblank => {}
+            EventKind::ScanlineStart => self.on_scanline_start(at),
+            EventKind::Hblank => self.on_hblank(at),
+            EventKind::Vblank => self.on_vblank(),
         }
     }
 }
@@ -90,6 +106,8 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::{LINE_CLOCKS, VBLANK_LINE};
+    use crate::sysregs::{HTIME_LOW, NMITIMEN};
 
     #[test]
     fn event_is_consumed_by_the_access_that_crosses_it() {
@@ -117,5 +135,34 @@ mod tests {
         let before = m.clock();
         assert_eq!(m.read16(0x7E0010), 0xBEEF);
         assert_eq!(m.clock() - before, 16);
+    }
+
+    #[test]
+    fn vblank_nmi_reaches_the_cpu_when_enabled() {
+        let mut m = Machine::new();
+        let _ = m.bus.sysregs.write(NMITIMEN, 0x80);
+        m.start_video();
+        m.idle(u64::from(VBLANK_LINE) * LINE_CLOCKS + 1);
+        assert!(m.cpu.nmi_pending);
+    }
+
+    #[test]
+    fn vblank_without_nmi_enable_latches_nothing() {
+        let mut m = Machine::new();
+        m.start_video();
+        m.idle(u64::from(VBLANK_LINE) * LINE_CLOCKS + 1);
+        assert!(!m.cpu.nmi_pending);
+    }
+
+    #[test]
+    fn h_timer_irq_reaches_the_cpu() {
+        let mut m = Machine::new();
+        let _ = m.bus.sysregs.write(HTIME_LOW, 100);
+        let _ = m.bus.sysregs.write(NMITIMEN, 0x10);
+        m.start_video();
+        m.idle(100 * 4 - 1);
+        assert!(!m.cpu.irq_pending);
+        m.idle(1);
+        assert!(m.cpu.irq_pending);
     }
 }

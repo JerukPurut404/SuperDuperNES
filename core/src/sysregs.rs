@@ -192,6 +192,14 @@ impl SysRegs {
         }
     }
 
+    /// The dot where an H-timer compare can match, or None when H timing is off.
+    /// The frame clock uses this to schedule the match point on each line.
+    pub fn h_compare_dot(&self) -> Option<u16> {
+        match self.irq_mode() {
+            1 | 3 => Some(self.htime),
+            _ => None,
+        }
+    }
     /// Sets the live state of one pad (0–3) from the frontend.
     pub fn set_buttons(&mut self, pad: usize, bits: u16) {
         if let Some(slot) = self.buttons.get_mut(pad) {

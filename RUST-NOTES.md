@@ -217,3 +217,26 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
 - **Frontend contract.** `load_rom` zeroes SRAM. The frontend must call
   `load_sram` with the `.srm` bytes after loading a ROM, and it should check
   the length, because `load_sram` rejects a mismatch.
+
+## Milestone 5a: system register rules
+
+- **Constants in patterns.** `NMITIMEN => ...` matches the constant because it is
+  declared `const` with an uppercase name. If the name were lowercase
+  (`nmitimen =>`), the pattern would bind a new variable that matches every
+  address, and the arm would silently catch everything.
+- **`#[must_use]` on a return type.** The compiler warns when a `Requests` is
+  dropped. A forgotten NMI request therefore shows up at build time. `let _ =`
+  says "I know, I'm discarding this".
+- **`?` as an early exit.** `let value = self.peek(addr)?;` returns `None` before
+  any side effect runs, so `read` can clear a flag only for addresses it actually
+  answers.
+- **`get_mut` instead of indexing.** `if let Some(slot) = self.buttons.get_mut(pad)`
+  checks the bounds and does not panic. Indexing would panic on a bad pad number.
+- **Struct literals run in source order.** `parse` reads the fields in the same
+  order `save` wrote them. The byte order is the file format, so reordering
+  fields is a format change and needs a `STATE_VERSION` bump.
+- **Operator precedence.** In Rust, `&` binds tighter than `==`, which is the
+  opposite of C. Parentheses still help the reader, so `(addr & 1) == 0` is
+  written out.
+- **`[u16; 4]` derives `Default`.** Arrays up to length 32 implement `Default`
+  when their element does, so `SysRegs` can derive it.

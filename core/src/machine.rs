@@ -1,7 +1,8 @@
 //! The machine owns every component and drives the master clock.
 //!
-//! Milestone 1: `idle` is the only way to advance time, because there is no
-//! CPU stepping yet. Events fire in order as the clock passes them.
+//! Time moves in two ways: CPU accesses (see cpu/access.rs) and `idle`, which
+//! jumps the clock forward and runs due events with no CPU activity. Both use
+//! the same event handlers.
 //!
 //! Save states load in two phases. Every chunk is first decoded into staging
 //! values. Only when all of them succeed are the live components replaced, so
@@ -11,6 +12,7 @@ use crate::bus::Bus;
 use crate::cpu::Cpu;
 use crate::scheduler::{EventKind, Scheduler};
 use crate::state::{StateError, StateReader, StateWriter, STATE_MAGIC, STATE_VERSION};
+use crate::sysregs::SysRegs;
 
 pub struct Machine {
     pub cpu: Cpu,
@@ -39,8 +41,9 @@ impl Machine {
         self.bus.clock
     }
 
-    /// Advances the clock by `cycles` with no CPU activity, returning the events
-    /// that fired as (scheduled_time, kind) pairs in firing order.
+    /// Advances the clock by `cycles` with no CPU activity. Returns the events
+    /// that fired as (scheduled_time, kind) pairs in firing order. Each event's
+    /// handler runs at its own time, the same as during CPU accesses.
     pub fn idle(&mut self, cycles: u64) -> Vec<(u64, EventKind)> {
         let target = self.bus.clock + cycles;
         let mut fired = Vec::new();
@@ -50,8 +53,9 @@ impl Machine {
             }
             // Jump the clock to the event so it fires at its own time.
             self.bus.clock = self.bus.clock.max(due);
-            if let Some(event) = self.scheduler.pop_due(self.bus.clock) {
-                fired.push(event);
+            if let Some((at, kind)) = self.scheduler.pop_due(self.bus.clock) {
+                self.on_event(at, kind);
+                fired.push((at, kind));
             }
         }
         self.bus.clock = target;
@@ -70,6 +74,10 @@ impl Machine {
         let mut bus = StateWriter::new();
         self.bus.save(&mut bus);
         out.put_chunk(*b"BUS ", &bus.into_bytes());
+
+        let mut sys = StateWriter::new();
+        self.bus.sysregs.save(&mut sys);
+        out.put_chunk(*b"SREG", &sys.into_bytes());
 
         let mut sched = StateWriter::new();
         self.scheduler.save(&mut sched);
@@ -92,14 +100,15 @@ impl Machine {
 
         // Phase 1: decode everything into staging values. `self` is not touched.
         // Any `?` here returns early, and the machine keeps its old state.
-        // The staging CPU and scheduler start from fresh values and are only
-        // assigned to the machine in phase 2.
         let mut cpu_in = input.get_chunk(*b"CPU ")?;
         let mut cpu = Cpu::power_on();
         cpu.load(&mut cpu_in)?;
 
         let mut bus_in = input.get_chunk(*b"BUS ")?;
         let bus = self.bus.parse_state(&mut bus_in)?;
+
+        let mut sys_in = input.get_chunk(*b"SREG")?;
+        let sysregs = SysRegs::parse(&mut sys_in)?;
 
         let mut sched_in = input.get_chunk(*b"SCHD")?;
         let mut scheduler = Scheduler::default();
@@ -108,6 +117,7 @@ impl Machine {
         // Phase 2: commit. Nothing below returns an error.
         self.cpu = cpu;
         self.bus.commit_state(bus);
+        self.bus.sysregs = sysregs;
         self.scheduler = scheduler;
         Ok(())
     }
@@ -122,6 +132,8 @@ impl Default for Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::{LINE_CLOCKS, VBLANK_LINE};
+    use crate::sysregs::RDNMI;
 
     #[test]
     fn idle_fires_events_at_their_own_time() {
@@ -171,8 +183,8 @@ mod tests {
         source.bus.write(0x7E_0042, 0x99);
         source.idle(1234);
         let blob = source.save_state();
-        // Cut the last byte of the scheduler chunk. The CPU and BUS chunks
-        // still parse, so this checks that they are not applied on failure.
+        // Cut the last byte of the scheduler chunk. The earlier chunks still
+        // parse, so this checks that nothing is applied on failure.
         let truncated = &blob[..blob.len() - 1];
 
         let mut target = Machine::new();
@@ -182,5 +194,19 @@ mod tests {
 
         assert_eq!(target.load_state(truncated), Err(StateError::Truncated));
         assert_eq!(target.save_state(), before);
+    }
+
+    #[test]
+    fn frame_clock_and_registers_survive_a_save() {
+        let mut a = Machine::new();
+        a.write(0x00_4200, 0x80); // NMI enable
+        a.start_video();
+        a.idle(u64::from(VBLANK_LINE) * LINE_CLOCKS + 10);
+        let blob = a.save_state();
+
+        let mut b = Machine::new();
+        b.load_state(&blob).expect("load should succeed");
+        assert_ne!(b.bus.peek(u32::from(RDNMI)) & 0x80, 0);
+        assert_eq!(b.save_state(), blob);
     }
 }
