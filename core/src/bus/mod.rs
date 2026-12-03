@@ -14,6 +14,7 @@ pub mod lorom;
 pub mod sram;
 
 use crate::dma::{Dma, DMA_FIRST, DMA_LAST, HDMAEN, MDMAEN};
+use crate::ppu::Ppu;
 use crate::state::{StateError, StateReader, StateWriter};
 use crate::sysregs::{Requests, SysRegs};
 use crc::crc32;
@@ -78,6 +79,8 @@ pub struct Bus {
     pub sysregs: SysRegs,
     /// DMA channel registers and $420C. Public so the machine can run transfers.
     pub dma: Dma,
+    // PPU registers and video memory. Public for the frame code and tests.
+    pub ppu: Ppu,
     /// Channels selected by $420B writes that have not started yet.
     /// The machine takes this after each write.
     dma_request: u8,
@@ -103,6 +106,7 @@ impl Bus {
             open_bus_mode: OpenBusMode::LastValue,
             sysregs: SysRegs::default(),
             dma: Dma::default(),
+            ppu: Ppu::default(),
             dma_request: 0,
             pending: Requests::default(),
             // Allocated once here. Hot-path code never allocates.
@@ -122,6 +126,7 @@ impl Bus {
     pub fn load_rom(&mut self, image: &[u8]) {
         self.sysregs = SysRegs::default();
         self.dma = Dma::default();
+        self.ppu = Ppu::default();
         self.dma_request = 0;
         self.wram_addr = 0;
         self.rom = if image.len() % 1024 == 512 {
@@ -261,6 +266,7 @@ impl Bus {
         match offset {
             WMDATA => Some(self.wram_port_read()),
             DMA_FIRST..=DMA_LAST => self.dma.read(offset),
+            _ if Ppu::owns(offset) => self.ppu.read(offset),
             _ => self.sysregs.read(offset),
         }
     }
@@ -275,6 +281,7 @@ impl Bus {
             MDMAEN => self.dma_request |= value,
             HDMAEN => self.dma.hdmaen = value,
             DMA_FIRST..=DMA_LAST => self.dma.write(offset, value),
+            _ if Ppu::owns(offset) => self.ppu.write(offset, value),
             _ => {
                 let requests = self.sysregs.write(offset, value);
                 self.pending = self.pending.merge(requests);
@@ -287,6 +294,7 @@ impl Bus {
         match offset {
             WMDATA => Some(self.wram[self.wram_addr as usize]),
             DMA_FIRST..=DMA_LAST => self.dma.read(offset),
+            _ if Ppu::owns(offset) => self.ppu.peek(offset),
             _ => self.sysregs.peek(offset),
         }
     }
@@ -720,5 +728,38 @@ mod memsel_tests {
         bus.load_rom(&memsel_test_rom(0x20));
         let _ = bus.sysregs.write(crate::sysregs::MEMSEL, 0x01);
         assert_eq!(read_cost(&mut bus, 0x80_8000), 8);
+    }
+}
+
+#[cfg(test)]
+mod ppu_routing_tests {
+    use super::*;
+
+    #[test]
+    fn ppu_registers_are_routed_to_the_ppu() {
+        let mut bus = Bus::new();
+        bus.write(0x00_2115, 0x80); // VMAIN: step after the high byte
+        bus.write(0x00_2116, 0x34);
+        bus.write(0x00_2117, 0x12);
+        bus.write(0x00_2118, 0xAB);
+        bus.write(0x00_2119, 0xCD);
+        let vram = bus.ppu.vram();
+        assert_eq!(vram[0x1234 * 2], 0xAB);
+        assert_eq!(vram[0x1234 * 2 + 1], 0xCD);
+    }
+
+    #[test]
+    fn write_only_ppu_register_reads_open_bus() {
+        let mut bus = Bus::new();
+        bus.write(0x00_2100, 0x0F);
+        bus.write(0x00_0000, 0x55); // a WRAM write leaves 0x55 on the data bus
+        assert_eq!(bus.read(0x00_2100), 0x55);
+    }
+
+    #[test]
+    fn dma_b_writes_reach_the_ppu() {
+        let mut bus = Bus::new();
+        bus.dma_b_write(0x2118, 0xAB);
+        assert_eq!(bus.ppu.vram()[0], 0xAB);
     }
 }

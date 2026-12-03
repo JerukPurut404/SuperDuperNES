@@ -369,3 +369,13 @@ Known gaps:
 - ASSUMPTION: CGDATAREAD returns bit 7 of the high byte as 0, not open bus.
 - ASSUMPTION: INIDISP powers on as $80 (forced blank).
 - Not modelled yet: the OAM and VRAM write windows (the sheet allows OAM writes only in V-blank or forced blank, and writes are accepted now), VRAM reads ($2139/$213A), the $2137 latch, $213C–$213F, BG scroll combining, and the write-twice behaviour of mode 7 C/D/X/Y.
+## Milestone 7b: PPU on the bus and in DMA
+- `$2100–$213F` is routed to `Ppu` through match-guard arms in the bus. CPU reads, CPU writes, peeks, and DMA B-bus accesses all use the same routing, so DMA into `$2118` and a CPU write to `$2118` have the same effect.
+- Write-only registers read as open bus.
+- The `PPU ` chunk sits between `DMA ` and `SCHD`. Phase 1 parses it; phase 2 commits it. `STATE_VERSION` is 9.
+- `vram()`, `cgram()`, and `oam()` return copies as bytes. They exist for tests and debugging, not the hot path.
+- ASSUMPTION: B-bus writes to PPU registers take effect immediately. The forced-blank and V-blank write windows arrive in 7c.
+- ASSUMPTION: DMA still costs 8 clocks per byte, as in 6a, whatever the destination.
+- Concepts: a match guard (`_ if cond =>`) selects an arm by a condition instead of a fixed pattern. Ownership of a register range stays inside the PPU module. `Bus` holds `Ppu` as a field, so save and load use the same two phases as every other component.
+- Not modelled yet: the OAM and VRAM write windows (7c), `$2137`, `$2139/$213A` reads, `$213C–$213F`, HDMA into PPU registers, and DMA into the APU ports `$2140–$2143`.
+- Concept: an associated function has no `self` and is called as `Type::name(args)`. A method takes `&self` and is called as `value.name(args)`. `Ppu::owns` checks only the address, so it is an associated function.

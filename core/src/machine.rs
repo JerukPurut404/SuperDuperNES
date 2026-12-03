@@ -11,6 +11,7 @@
 use crate::bus::Bus;
 use crate::cpu::instructions::Unimplemented;
 use crate::cpu::Cpu;
+use crate::ppu::Ppu;
 use crate::scheduler::{EventKind, Scheduler};
 use crate::state::{StateError, StateReader, StateWriter, STATE_MAGIC, STATE_VERSION};
 use crate::sysregs::SysRegs;
@@ -109,6 +110,10 @@ impl Machine {
         self.bus.dma.save(&mut dma);
         out.put_chunk(*b"DMA ", &dma.into_bytes());
 
+        let mut ppu = StateWriter::new();
+        self.bus.ppu.save(&mut ppu);
+        out.put_chunk(*b"PPU ", &ppu.into_bytes());
+
         let mut sched = StateWriter::new();
         self.scheduler.save(&mut sched);
         out.put_chunk(*b"SCHD", &sched.into_bytes());
@@ -143,6 +148,9 @@ impl Machine {
         let mut dma_in = input.get_chunk(*b"DMA ")?;
         let dma = crate::dma::Dma::parse(&mut dma_in)?;
 
+        let mut ppu_in = input.get_chunk(*b"PPU ")?;
+        let ppu = Ppu::parse(&mut ppu_in)?;
+
         let mut sched_in = input.get_chunk(*b"SCHD")?;
         let mut scheduler = Scheduler::default();
         scheduler.load(&mut sched_in)?;
@@ -152,6 +160,7 @@ impl Machine {
         self.bus.commit_state(bus);
         self.bus.sysregs = sysregs;
         self.bus.dma = dma;
+        self.bus.ppu = ppu;
         self.scheduler = scheduler;
         Ok(())
     }

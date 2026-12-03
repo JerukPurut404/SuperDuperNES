@@ -180,6 +180,21 @@ impl PyMachine {
     }
 
     /// Starts the scanline and frame clock. Call once after load_rom.
+    /// VRAM contents, 64 KB. Used by tests and debugging.
+    fn vram<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, self.inner.bus.ppu.vram())
+    }
+
+    /// CGRAM contents, 512 bytes: 256 colours, two bytes each.
+    fn cgram<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, self.inner.bus.ppu.cgram())
+    }
+
+    /// OAM contents, 544 bytes.
+    fn oam<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, self.inner.bus.ppu.oam())
+    }
+
     fn start_video(&mut self) {
         self.inner.start_video();
     }
