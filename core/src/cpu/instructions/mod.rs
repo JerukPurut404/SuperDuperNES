@@ -11,9 +11,11 @@
 //! lists every one.
 
 pub mod flow;
+pub mod logic;
 pub mod modes;
 pub mod ops;
 pub mod stack;
+use logic::Shift;
 
 use crate::cpu::registers::{FLAG_C, FLAG_D, FLAG_I, FLAG_V};
 use crate::machine::Machine;
@@ -219,6 +221,111 @@ impl Machine {
             0xE2 => self.sep(),
             0xFB => self.xce(),
             0xEA => self.internal_cycle(), // NOP
+
+            // Logic (logic.rs)
+            0x29 => self.and(Mode::Immediate),
+            0x25 => self.and(Mode::Direct),
+            0x35 => self.and(Mode::DirectX),
+            0x2D => self.and(Mode::Absolute),
+            0x3D => self.and(Mode::AbsoluteX),
+            0x39 => self.and(Mode::AbsoluteY),
+            0x21 => self.and(Mode::DirectIndexedIndirectX),
+            0x31 => self.and(Mode::DirectIndirectIndexedY),
+            0x32 => self.and(Mode::DirectIndirect),
+            0x27 => self.and(Mode::DirectIndirectLong),
+            0x37 => self.and(Mode::DirectIndirectLongIndexedY),
+            0x2F => self.and(Mode::AbsoluteLong),
+            0x3F => self.and(Mode::AbsoluteLongX),
+            0x23 => self.and(Mode::StackRelative),
+            0x33 => self.and(Mode::StackRelativeIndirectIndexedY),
+
+            0x09 => self.ora(Mode::Immediate),
+            0x05 => self.ora(Mode::Direct),
+            0x15 => self.ora(Mode::DirectX),
+            0x0D => self.ora(Mode::Absolute),
+            0x1D => self.ora(Mode::AbsoluteX),
+            0x19 => self.ora(Mode::AbsoluteY),
+            0x01 => self.ora(Mode::DirectIndexedIndirectX),
+            0x11 => self.ora(Mode::DirectIndirectIndexedY),
+            0x12 => self.ora(Mode::DirectIndirect),
+            0x07 => self.ora(Mode::DirectIndirectLong),
+            0x17 => self.ora(Mode::DirectIndirectLongIndexedY),
+            0x0F => self.ora(Mode::AbsoluteLong),
+            0x1F => self.ora(Mode::AbsoluteLongX),
+            0x03 => self.ora(Mode::StackRelative),
+            0x13 => self.ora(Mode::StackRelativeIndirectIndexedY),
+
+            0x49 => self.eor(Mode::Immediate),
+            0x45 => self.eor(Mode::Direct),
+            0x55 => self.eor(Mode::DirectX),
+            0x4D => self.eor(Mode::Absolute),
+            0x5D => self.eor(Mode::AbsoluteX),
+            0x59 => self.eor(Mode::AbsoluteY),
+            0x41 => self.eor(Mode::DirectIndexedIndirectX),
+            0x51 => self.eor(Mode::DirectIndirectIndexedY),
+            0x52 => self.eor(Mode::DirectIndirect),
+            0x47 => self.eor(Mode::DirectIndirectLong),
+            0x57 => self.eor(Mode::DirectIndirectLongIndexedY),
+            0x4F => self.eor(Mode::AbsoluteLong),
+            0x5F => self.eor(Mode::AbsoluteLongX),
+            0x43 => self.eor(Mode::StackRelative),
+            0x53 => self.eor(Mode::StackRelativeIndirectIndexedY),
+
+            // Compare (logic.rs)
+            0xC9 => self.compare_a(Mode::Immediate),
+            0xC5 => self.compare_a(Mode::Direct),
+            0xD5 => self.compare_a(Mode::DirectX),
+            0xCD => self.compare_a(Mode::Absolute),
+            0xDD => self.compare_a(Mode::AbsoluteX),
+            0xD9 => self.compare_a(Mode::AbsoluteY),
+            0xC1 => self.compare_a(Mode::DirectIndexedIndirectX),
+            0xD1 => self.compare_a(Mode::DirectIndirectIndexedY),
+            0xD2 => self.compare_a(Mode::DirectIndirect),
+            0xC7 => self.compare_a(Mode::DirectIndirectLong),
+            0xD7 => self.compare_a(Mode::DirectIndirectLongIndexedY),
+            0xCF => self.compare_a(Mode::AbsoluteLong),
+            0xDF => self.compare_a(Mode::AbsoluteLongX),
+            0xC3 => self.compare_a(Mode::StackRelative),
+            0xD3 => self.compare_a(Mode::StackRelativeIndirectIndexedY),
+            0xE0 => self.compare_x(Mode::Immediate),
+            0xE4 => self.compare_x(Mode::Direct),
+            0xEC => self.compare_x(Mode::Absolute),
+            0xC0 => self.compare_y(Mode::Immediate),
+            0xC4 => self.compare_y(Mode::Direct),
+            0xCC => self.compare_y(Mode::Absolute),
+
+            // Shifts and rotates (logic.rs)
+            0x0A => self.shift_a(Shift::Asl),
+            0x06 => self.shift_memory(Shift::Asl, Mode::Direct),
+            0x16 => self.shift_memory(Shift::Asl, Mode::DirectX),
+            0x0E => self.shift_memory(Shift::Asl, Mode::Absolute),
+            0x1E => self.shift_memory(Shift::Asl, Mode::AbsoluteX),
+            0x4A => self.shift_a(Shift::Lsr),
+            0x46 => self.shift_memory(Shift::Lsr, Mode::Direct),
+            0x56 => self.shift_memory(Shift::Lsr, Mode::DirectX),
+            0x4E => self.shift_memory(Shift::Lsr, Mode::Absolute),
+            0x5E => self.shift_memory(Shift::Lsr, Mode::AbsoluteX),
+            0x2A => self.shift_a(Shift::Rol),
+            0x26 => self.shift_memory(Shift::Rol, Mode::Direct),
+            0x36 => self.shift_memory(Shift::Rol, Mode::DirectX),
+            0x2E => self.shift_memory(Shift::Rol, Mode::Absolute),
+            0x3E => self.shift_memory(Shift::Rol, Mode::AbsoluteX),
+            0x6A => self.shift_a(Shift::Ror),
+            0x66 => self.shift_memory(Shift::Ror, Mode::Direct),
+            0x76 => self.shift_memory(Shift::Ror, Mode::DirectX),
+            0x6E => self.shift_memory(Shift::Ror, Mode::Absolute),
+            0x7E => self.shift_memory(Shift::Ror, Mode::AbsoluteX),
+
+            // Bit tests (logic.rs)
+            0x89 => self.bit(Mode::Immediate),
+            0x24 => self.bit(Mode::Direct),
+            0x2C => self.bit(Mode::Absolute),
+            0x34 => self.bit(Mode::DirectX),
+            0x3C => self.bit(Mode::AbsoluteX),
+            0x04 => self.tsb(Mode::Direct),
+            0x0C => self.tsb(Mode::Absolute),
+            0x14 => self.trb(Mode::Direct),
+            0x1C => self.trb(Mode::Absolute),
 
             _ => return Err(Unimplemented { opcode, address }),
         }

@@ -159,3 +159,12 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
 - **`map_err` changes the error type.** `Machine::step` returns `Result<(), Unimplemented>`. `map_err` turns that into a `PyErr` so PyO3 can raise it as a Python `NotImplementedError`. The core never learns about Python.
 - **`?` returns early.** In `step`, `?` returns the Python error if the core failed. Otherwise execution continues to the cycle count.
 - **Test ROMs with a reset vector.** The Python tests write code at `$00:8000` and point the reset vector at it. The CPU then starts in a known state without any setup calls.
+
+## Milestone 3c: logic, compare, shifts, bit tests
+
+- **Rust's `&` binds tighter than `==`.** In C, `x & 1 == 0` parses as `x & (1 == 0)`, which is a classic bug. In Rust, `x & 1 == 0` parses as `(x & 1) == 0`, but the parentheses are still worth writing so the next reader does not have to remember the rule.
+- **Inherent method names must be unique across `impl` blocks.** Two modules can each write `impl Machine`, but a repeated method name is error E0592. The helpers were named `a_bits` and `put_a` to avoid clashing with `ops.rs`.
+- **Function pointers take non-capturing closures.** `fn(u16, u16) -> u16` accepts `|a: u16, b: u16| a & b`. The closure cannot capture local state, so the operation stays a plain value.
+- **Derive `PartialEq` to compare enums.** `mode != Mode::Immediate` needs `PartialEq` on `Mode`, which the enum derives.
+- **Shifts compute the carry before writing it.** `shift_value` saves `old_carry` first. ROL and ROR read the old carry, while C is overwritten with the bit shifted out.
+- **`set_nz` now exists in three files** (`ops.rs`, `stack.rs`, `logic.rs`). Merge them into one helper in the next cleanup milestone.
