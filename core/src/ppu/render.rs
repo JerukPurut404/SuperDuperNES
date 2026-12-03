@@ -1,0 +1,567 @@
+//! Background rendering and the framebuffer (milestone 7c).
+//!
+//! Scope: BG mode 1 on three layers, 8x8 and 16x16 tiles, per-tile flips and
+//! priority, the BG3-on-top bit, INIDISP brightness, and forced blank. Other
+//! modes draw the backdrop only until later milestones add them. Sprites,
+//! windows, mosaic, mode 7, and colour math are not modelled.
+//!
+//! A line is drawn when its scanline-start event fires, from register and VRAM
+//! state at that moment, so writes made partway through a line show on the next
+//! line. ASSUMPTION: hardware latches some registers partway into the line.
+//!
+//! The layout facts this file relies on (tilemap entry bits, BGnSC and BGnNBA
+//! units, BGMODE bit positions, 4bpp plane order, mode 1 priority order) are
+//! from memory. Each is listed as ASSUMPTION in RUST-NOTES.md until checked
+//! against a second source.
+
+use super::*;
+
+const BGMODE: u16 = 0x2105;
+const BG1SC: u16 = 0x2107;
+const BG2SC: u16 = 0x2108;
+const BG3SC: u16 = 0x2109;
+const BG12NBA: u16 = 0x210B;
+const BG34NBA: u16 = 0x210C;
+
+/// BGMODE bit 3 puts BG3 in front in mode 1. ASSUMPTION.
+const BGMODE_BG3_TOP: u8 = 0x08;
+/// BGMODE bits 4-7 select 16x16 tiles for BG1-BG4. ASSUMPTION.
+const BGMODE_BG1_BIG: u8 = 0x10;
+const BGMODE_BG2_BIG: u8 = 0x20;
+const BGMODE_BG3_BIG: u8 = 0x40;
+
+/// Tilemap entry: bits 9-0 tile, 12-10 palette, 13 priority, 14 horizontal
+/// flip, 15 vertical flip. ASSUMPTION.
+const ENTRY_PRIORITY: u16 = 0x2000;
+const ENTRY_HFLIP: u16 = 0x4000;
+const ENTRY_VFLIP: u16 = 0x8000;
+
+pub const FB_WIDTH: usize = 256;
+pub const FB_HEIGHT: usize = 224;
+pub const FB_BYTES: usize = FB_WIDTH * FB_HEIGHT * 2;
+
+/// Mode 1 front-to-back order with BG3 behind: (layer, high priority).
+/// Sprites will interleave in 7e. ASSUMPTION.
+const ORDER_NORMAL: [(usize, bool); 6] = [
+    (0, true),
+    (1, true),
+    (0, false),
+    (1, false),
+    (2, true),
+    (2, false),
+];
+
+/// The same order with BG3 in front (BGMODE bit 3). ASSUMPTION.
+const ORDER_BG3_TOP: [(usize, bool); 6] = [
+    (2, true),
+    (0, true),
+    (1, true),
+    (0, false),
+    (1, false),
+    (2, false),
+];
+
+/// Per-layer setup, copied from the registers once per line.
+#[derive(Clone, Copy)]
+struct Layer {
+    /// Colour depth: 2 or 4 bits per pixel.
+    bpp: u8,
+    /// BGnSC. Bits 7-2: tilemap base in 2 KB steps. Bits 1-0: map size.
+    screen: u8,
+    /// Character data base, in bytes.
+    char_base: usize,
+    /// False for 8x8 tiles, true for 16x16.
+    big_tiles: bool,
+    hscroll: u16,
+    vscroll: u16,
+}
+
+impl Layer {
+    /// Colour index (palette already applied) and tile priority, or None when
+    /// the pixel is transparent.
+    fn sample(&self, vram: &[u8], x: usize, y: usize) -> Option<(u8, bool)> {
+        let tile_size = if self.big_tiles { 16 } else { 8 };
+        // Bit 0 of the size makes the map 64 tiles wide; bit 1 makes it 64
+        // tall. ASSUMPTION.
+        let maps_x = if (self.screen & 0x01) != 0 { 2 } else { 1 };
+        let maps_y = if (self.screen & 0x02) != 0 { 2 } else { 1 };
+        let px = (x + usize::from(self.hscroll)) % (maps_x * 32 * tile_size);
+        let py = (y + usize::from(self.vscroll)) % (maps_y * 32 * tile_size);
+
+        let tile_x = px / tile_size;
+        let tile_y = py / tile_size;
+        // Each 32x32 screen is 0x800 bytes. The screen to the right follows at
+        // +0x800, the screen below at +0x1000.
+        let map_base =
+            (usize::from(self.screen & 0xFC) << 9) + (tile_x / 32) * 0x800 + (tile_y / 32) * 0x1000;
+        let entry = vram_word(vram, map_base + (tile_y % 32) * 64 + (tile_x % 32) * 2);
+
+        let mut fx = px % tile_size;
+        let mut fy = py % tile_size;
+        if (entry & ENTRY_HFLIP) != 0 {
+            fx = tile_size - 1 - fx;
+        }
+        if (entry & ENTRY_VFLIP) != 0 {
+            fy = tile_size - 1 - fy;
+        }
+        let mut tile = usize::from(entry & 0x03FF);
+        if self.big_tiles {
+            // A 16x16 tile is four 8x8 tiles: +0 top left, +1 top right,
+            // +16 bottom left, +17 bottom right.
+            tile = (tile + (fy / 8) * 16 + fx / 8) & 0x03FF;
+            fx %= 8;
+            fy %= 8;
+        }
+
+        let index = match self.bpp {
+            2 => sample_2bpp(vram, self.char_base, tile, fx, fy),
+            _ => sample_4bpp(vram, self.char_base, tile, fx, fy),
+        };
+        if index == 0 {
+            return None;
+        }
+        let palette = ((entry >> 10) & 0x07) as u8;
+        Some(((palette << self.bpp) | index, (entry & ENTRY_PRIORITY) != 0))
+    }
+}
+
+/// Word at a VRAM byte address. Wraps at 64 KB.
+fn vram_word(vram: &[u8], addr: usize) -> u16 {
+    let low = u16::from(vram[addr & 0xFFFF]);
+    let high = u16::from(vram[(addr + 1) & 0xFFFF]);
+    low | (high << 8)
+}
+
+/// One pixel's colour bits from a row word. Plane 0 is the low byte, plane 1
+/// the high byte. Pixel 0 is the leftmost, at bit 7.
+fn plane_pair(word: u16, fx: usize) -> u8 {
+    let low = (word >> (7 - fx)) & 1;
+    let high = (word >> (15 - fx)) & 1;
+    (low | (high << 1)) as u8
+}
+
+/// 2bpp tile: one word per row, 16 bytes per tile.
+fn sample_2bpp(vram: &[u8], base: usize, tile: usize, fx: usize, fy: usize) -> u8 {
+    plane_pair(vram_word(vram, base + tile * 16 + fy * 2), fx)
+}
+
+/// 4bpp tile: planes 0-1 in the first 16 bytes, planes 2-3 in the next 16.
+fn sample_4bpp(vram: &[u8], base: usize, tile: usize, fx: usize, fy: usize) -> u8 {
+    let row = base + tile * 32 + fy * 2;
+    plane_pair(vram_word(vram, row), fx) | (plane_pair(vram_word(vram, row + 16), fx) << 2)
+}
+
+/// BGnNBA nibble to a character base in bytes, in 8 KB units. ASSUMPTION.
+fn nibble_base(nibble: u8) -> usize {
+    usize::from(nibble) << 13
+}
+
+fn cgram_word(cgram: &Cgram, index: u8) -> u16 {
+    u16::from(cgram.byte(index, false)) | (u16::from(cgram.byte(index, true)) << 8)
+}
+
+/// Scales a BGR555 colour by brightness (0-15). ASSUMPTION: linear; hardware
+/// may round each channel differently.
+fn scaled(colour: u16, brightness: u8) -> u16 {
+    let level = u16::from(brightness);
+    let channel = |shift: u16| ((colour >> shift) & 0x1F) * level / 15;
+    channel(0) | (channel(5) << 5) | (channel(10) << 10)
+}
+
+fn put_pixel(fb: &mut [u8], x: usize, word: u16) {
+    let [low, high] = word.to_le_bytes();
+    fb[x * 2] = low;
+    fb[x * 2 + 1] = high;
+}
+
+fn fill_row(fb: &mut [u8], word: u16) {
+    for x in 0..FB_WIDTH {
+        put_pixel(fb, x, word);
+    }
+}
+
+impl Ppu {
+    /// The framebuffer: FB_WIDTH x FB_HEIGHT pixels, one little-endian BGR555
+    /// word each. Not part of the save state.
+    pub fn framebuffer(&self) -> &[u8] {
+        &self.fb
+    }
+
+    /// Frame event: true at V-blank start, false at line 0.
+    pub fn set_in_vblank(&mut self, on: bool) {
+        self.in_vblank = on;
+    }
+
+    /// Draws one visible line into its framebuffer row.
+    pub fn render_line(&mut self, line: usize) {
+        debug_assert!(line < FB_HEIGHT, "line {line} is off screen");
+        let inidisp = self.reg(INIDISP);
+        let bgmode = self.reg(BGMODE);
+        let brightness = inidisp & 0x0F;
+        let backdrop = scaled(cgram_word(&self.cgram, 0), brightness);
+        let layers = self.mode1_layers();
+        let order = if (bgmode & BGMODE_BG3_TOP) != 0 {
+            &ORDER_BG3_TOP
+        } else {
+            &ORDER_NORMAL
+        };
+
+        // All reads of `self` happen above. The fields borrowed below are
+        // disjoint, so the compiler lets them coexist.
+        let vram = self.vram.as_slice();
+        let cgram = &self.cgram;
+        let row = line * FB_WIDTH * 2;
+        let fb = &mut self.fb[row..row + FB_WIDTH * 2];
+
+        if (inidisp & 0x80) != 0 {
+            fb.fill(0);
+            return;
+        }
+        if (bgmode & 0x07) != 1 {
+            fill_row(fb, backdrop);
+            return;
+        }
+        for x in 0..FB_WIDTH {
+            let samples = [
+                layers[0].sample(vram, x, line),
+                layers[1].sample(vram, x, line),
+                layers[2].sample(vram, x, line),
+            ];
+            // The first layer in front order that has an opaque pixel of the
+            // matching priority wins.
+            let colour = order
+                .iter()
+                .find_map(|&(layer, high)| match samples[layer] {
+                    Some((index, priority)) if priority == high => Some(index),
+                    _ => None,
+                });
+            let word = match colour {
+                Some(index) => scaled(cgram_word(cgram, index), brightness),
+                None => backdrop,
+            };
+            put_pixel(fb, x, word);
+        }
+    }
+
+    /// Mode 1: BG1 and BG2 are 4bpp, BG3 is 2bpp.
+    fn mode1_layers(&self) -> [Layer; 3] {
+        let bgmode = self.reg(BGMODE);
+        let nba12 = self.reg(BG12NBA);
+        let nba34 = self.reg(BG34NBA);
+        [
+            Layer {
+                bpp: 4,
+                screen: self.reg(BG1SC),
+                char_base: nibble_base(nba12 & 0x0F),
+                big_tiles: (bgmode & BGMODE_BG1_BIG) != 0,
+                hscroll: self.scroll[0],
+                vscroll: self.scroll[1],
+            },
+            Layer {
+                bpp: 4,
+                screen: self.reg(BG2SC),
+                char_base: nibble_base(nba12 >> 4),
+                big_tiles: (bgmode & BGMODE_BG2_BIG) != 0,
+                hscroll: self.scroll[2],
+                vscroll: self.scroll[3],
+            },
+            Layer {
+                bpp: 2,
+                screen: self.reg(BG3SC),
+                char_base: nibble_base(nba34 & 0x0F),
+                big_tiles: (bgmode & BGMODE_BG3_BIG) != 0,
+                hscroll: self.scroll[4],
+                vscroll: self.scroll[5],
+            },
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BG3VOFS: u16 = 0x2112;
+
+    /// Solid 4bpp tile of one colour index. Planes 0-1 fill the first 8 words
+    /// and planes 2-3 fill the last 8.
+    fn solid_4bpp(index: u8) -> [u16; 16] {
+        let plane = |bit: u8| if (index & bit) != 0 { 0x00FFu16 } else { 0 };
+        let low = plane(1) | (plane(2) << 8);
+        let high = plane(4) | (plane(8) << 8);
+        let mut words = [low; 16];
+        for word in &mut words[8..] {
+            *word = high;
+        }
+        words
+    }
+
+    fn poke_words(p: &mut Ppu, byte_addr: usize, words: &[u16]) {
+        for (i, word) in words.iter().enumerate() {
+            let at = byte_addr + i * 2;
+            p.vram.bytes_mut()[at..at + 2].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn set_colour(p: &mut Ppu, index: u8, colour: u16) {
+        p.write(CGADD, index);
+        p.write(CGDATA, colour as u8);
+        p.write(CGDATA, (colour >> 8) as u8);
+    }
+
+    fn mode1(p: &mut Ppu) {
+        p.write(INIDISP, 0x0F);
+        p.write(BGMODE, 0x01);
+    }
+
+    fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
+        let i = (y * FB_WIDTH + x) * 2;
+        u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
+    }
+
+    #[test]
+    fn mode1_fills_the_backdrop_where_layers_are_transparent() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x7C00);
+        assert_eq!(pixel(&p, 255, 0), 0x7C00);
+    }
+
+    #[test]
+    fn bg1_tile_renders_with_its_palette_and_char_base() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        // Palette 2, colour index 5: CGRAM entry 2 * 16 + 5 = 37.
+        set_colour(&mut p, 37, 0x001F);
+        p.write(BG12NBA, 0x01); // BG1 characters at $2000
+                                // Map entry 0: tile 1, palette 2.
+        poke_words(&mut p, 0x0000, &[0x0001 | (2 << 10)]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(5));
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+        assert_eq!(pixel(&p, 7, 0), 0x001F);
+        // Entry 1 is tile 0, which is empty: transparent.
+        assert_eq!(pixel(&p, 8, 0), 0x7C00);
+        // Row 8 reads map entry 32, also empty.
+        p.render_line(8);
+        assert_eq!(pixel(&p, 0, 8), 0x7C00);
+    }
+
+    #[test]
+    fn tile_flips_mirror_horizontal_and_vertical() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 3, 0x03E0);
+        set_colour(&mut p, 15, 0x001F);
+        p.write(BG12NBA, 0x01);
+        // Tile 0: colour 3 in the left four columns of every row.
+        let mut stripes = [0u16; 16];
+        for word in &mut stripes[..8] {
+            *word = 0xF0F0;
+        }
+        poke_words(&mut p, 0x2000, &stripes);
+        // Tile 1: colour 15 across the top row only.
+        let mut top_row = [0u16; 16];
+        top_row[0] = 0xFFFF;
+        top_row[8] = 0xFFFF;
+        poke_words(&mut p, 0x2000 + 32, &top_row);
+
+        // Plain entry 0: stripes on the left.
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x03E0);
+        assert_eq!(pixel(&p, 7, 0), 0x7C00);
+
+        // Horizontal flip moves the stripes to the right.
+        poke_words(&mut p, 0x0000, &[0x4000]);
+        p.render_line(1);
+        assert_eq!(pixel(&p, 0, 1), 0x7C00);
+        assert_eq!(pixel(&p, 7, 1), 0x03E0);
+
+        // Vertical flip on tile 1 moves its top row to the bottom.
+        poke_words(&mut p, 0x0000, &[0x8001]);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x7C00);
+        p.render_line(7);
+        assert_eq!(pixel(&p, 0, 7), 0x001F);
+    }
+
+    #[test]
+    fn sixteen_by_sixteen_tiles_use_four_subtiles() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        p.write(BGMODE, 0x11); // mode 1, BG1 uses 16x16 tiles
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        p.write(BG12NBA, 0x01);
+        // Entry 0 is tile 0. Its subtiles are 0, 1, 16, 17. Only tile 1 is
+        // opaque, so only the top-right quarter shows colour.
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        p.render_line(2);
+        assert_eq!(pixel(&p, 12, 2), 0x001F);
+        assert_eq!(pixel(&p, 2, 2), 0x7C00);
+        // The bottom half reads tiles 16 and 17, which are empty.
+        p.render_line(10);
+        assert_eq!(pixel(&p, 12, 10), 0x7C00);
+    }
+
+    #[test]
+    fn bg3_sits_on_top_when_bgmode_bit_3_is_set() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        p.write(BGMODE, 0x09); // mode 1 with BG3 on top
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        set_colour(&mut p, 5, 0x03E0);
+        // BG1: entries 0 and 1 are tile 1 with high priority.
+        p.write(BG12NBA, 0x01);
+        poke_words(&mut p, 0x0000, &[0x2001, 0x2001]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        // BG3: map at $0800, characters at $4000. Entry 0 is tile 1, palette 1,
+        // high priority (bit 13).
+        p.write(BG3SC, 0x04);
+        p.write(BG34NBA, 0x02);
+        poke_words(&mut p, 0x0800, &[0x2001 | (1 << 10)]);
+        poke_words(&mut p, 0x4000 + 16, &[0x00FFu16; 8]);
+        p.render_line(0);
+        // High-priority BG3 is in front of high-priority BG1.
+        assert_eq!(pixel(&p, 0, 0), 0x03E0);
+        // BG3 entry 1 is empty, so BG1 shows through.
+        assert_eq!(pixel(&p, 8, 0), 0x001F);
+        // Same tile at low priority: BG1's high-priority tile is in front.
+        poke_words(&mut p, 0x0800, &[0x0001 | (1 << 10)]);
+        p.render_line(1);
+        assert_eq!(pixel(&p, 0, 1), 0x001F);
+    }
+
+    #[test]
+    fn high_priority_beats_low_and_bg1_beats_bg2_at_equal_priority() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        set_colour(&mut p, 2, 0x03E0);
+        p.write(BG12NBA, 0x31); // BG1 at $2000, BG2 at $6000
+        p.write(BG2SC, 0x04);
+        // BG1 entry 0: tile 1, low priority.
+        poke_words(&mut p, 0x0000, &[0x0001]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        // BG2 entry 0 (map at $0800): tile 1, high priority, so it wins.
+        poke_words(&mut p, 0x0800, &[0x2001]);
+        poke_words(&mut p, 0x6000 + 32, &solid_4bpp(2));
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x03E0);
+        // Both low priority: BG1 is in front of BG2.
+        poke_words(&mut p, 0x0800, &[0x0001]);
+        p.render_line(1);
+        assert_eq!(pixel(&p, 0, 1), 0x001F);
+    }
+
+    #[test]
+    fn brightness_scales_every_channel() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        p.write(INIDISP, 0x07);
+        set_colour(&mut p, 0, 0x7FFF);
+        p.render_line(0);
+        // 31 * 7 / 15 = 14 in each channel.
+        assert_eq!(pixel(&p, 0, 0), 14 | (14 << 5) | (14 << 10));
+    }
+
+    #[test]
+    fn forced_blank_outputs_black_whatever_the_layers_hold() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7FFF);
+        p.write(INIDISP, 0x8F);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 128, 0), 0x0000);
+    }
+
+    #[test]
+    fn scroll_registers_combine_low_then_high_bytes() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        p.write(BG12NBA, 0x01);
+        // Entry 1 is opaque; entry 0 is empty.
+        poke_words(&mut p, 0x0002, &[0x0001]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        // BG1HOFS ($210D): low byte first, then bits 1-0 of the high byte.
+        // 0x108 = 264, which is 8 pixels into the 256-pixel map.
+        p.write(BG1HOFS, 0x08);
+        p.write(BG1HOFS, 0x01);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+        assert_eq!(pixel(&p, 8, 0), 0x7C00);
+    }
+
+    #[test]
+    fn wide_map_puts_the_second_column_at_0x800() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        p.write(BG12NBA, 0x01);
+        p.write(BG1SC, 0x01); // base $0000, 64 tiles wide
+                              // Opaque entry at tile column 32, which is the second screen at $0800.
+        poke_words(&mut p, 0x0800, &[0x0001]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        // Scroll 256 pixels right, so pixel 0 reads column 32.
+        p.write(BG1HOFS, 0x00);
+        p.write(BG1HOFS, 0x01);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+    }
+
+    #[test]
+    fn vram_and_oam_writes_need_vblank_or_forced_blank() {
+        let mut p = Ppu::default();
+        // Power-on is forced blank, so this write lands.
+        p.write(VMADDL, 0x00);
+        p.write(VMDATAL, 0xAB);
+        assert_eq!(p.vram()[0], 0xAB);
+        // Leaving forced blank outside V-blank closes the window.
+        p.write(INIDISP, 0x0F);
+        p.write(VMDATAL, 0xCD);
+        assert_eq!(p.vram()[2], 0x00);
+        p.write(OAMADDL, 0x00);
+        p.write(OAMDATA, 0x11);
+        p.write(OAMDATA, 0x22);
+        assert_eq!(p.oam()[0], 0x00);
+        assert_eq!(p.oam()[1], 0x00);
+        // V-blank reopens the window.
+        p.set_in_vblank(true);
+        p.write(OAMADDL, 0x00);
+        p.write(OAMDATA, 0x33);
+        p.write(OAMDATA, 0x44);
+        assert_eq!(p.oam()[0], 0x33);
+        assert_eq!(p.oam()[1], 0x44);
+        p.write(VMADDL, 0x05);
+        p.write(VMDATAL, 0xCD);
+        assert_eq!(p.vram()[10], 0xCD);
+    }
+
+    #[test]
+    fn render_state_round_trips() {
+        let mut p = Ppu::default();
+        p.write(BG1HOFS, 0x34); // leaves a low byte pending
+        p.write(BG3VOFS, 0x12);
+        p.write(BG3VOFS, 0x03);
+        p.set_in_vblank(true);
+        let mut w = StateWriter::new();
+        p.save(&mut w);
+        let mut r = StateReader::new(w.into_bytes());
+        let loaded = match Ppu::parse(&mut r) {
+            Ok(ppu) => ppu,
+            Err(_) => panic!("saved PPU state should parse"),
+        };
+        assert_eq!(loaded, p);
+        assert_eq!(loaded.scroll[5], 0x312);
+        assert_eq!(loaded.scroll_low[0], Some(0x34));
+    }
+}

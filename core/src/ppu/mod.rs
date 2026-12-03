@@ -8,6 +8,7 @@
 //! Every rule marked ASSUMPTION is also listed in RUST-NOTES.md.
 
 pub mod memory;
+pub mod render;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use memory::{Cgram, Oam, Vram, OAM_BYTES, VRAM_WORD_MASK};
@@ -38,6 +39,11 @@ pub const MPYM: u16 = 0x2135;
 pub const MPYH: u16 = 0x2136;
 pub const OAMDATAREAD: u16 = 0x2138;
 pub const CGDATAREAD: u16 = 0x213B;
+pub const BG1HOFS: u16 = 0x210D;
+/// Last BG scroll register ($2114, BG4VOFS).
+pub const BG4VOFS: u16 = 0x2114;
+/// BG1HOFS through BG4VOFS: eight write-twice scroll registers.
+const SCROLL_REGS: usize = 8;
 
 fn reg_index(addr: u16) -> usize {
     usize::from(addr - REG_FIRST)
@@ -65,6 +71,15 @@ pub struct Ppu {
     m7_latch: u8,
     m7a: i16,
     m7b: i8,
+    /// Set by frame events: true from V-blank start until line 0.
+    in_vblank: bool,
+    /// BG1HOFS..BG4VOFS, each combined from two writes into 10 bits.
+    scroll: [u16; SCROLL_REGS],
+    /// Low byte waiting for its high byte, one slot per scroll register.
+    scroll_low: [Option<u8>; SCROLL_REGS],
+    /// 256x224 framebuffer, one little-endian BGR555 word per pixel.
+    /// Not saved: it is redrawn every line, and would add 112 KB per state.
+    fb: Vec<u8>,
 }
 
 impl Default for Ppu {
@@ -86,6 +101,10 @@ impl Default for Ppu {
             m7_latch: 0,
             m7a: 0,
             m7b: 0,
+            in_vblank: false,
+            scroll: [0; SCROLL_REGS],
+            scroll_low: [None; SCROLL_REGS],
+            fb: vec![0; render::FB_BYTES],
         }
     }
 }
@@ -100,6 +119,10 @@ impl Ppu {
     pub fn write(&mut self, addr: u16, value: u8) {
         if (REG_FIRST..=WRITE_REG_LAST).contains(&addr) {
             self.regs[reg_index(addr)] = value;
+            if (BG1HOFS..=BG4VOFS).contains(&addr) {
+                self.write_scroll(addr, value);
+                return;
+            }
         }
         match addr {
             OAMADDL => self.set_oam_low(value),
@@ -171,6 +194,22 @@ impl Ppu {
         self.oam_addr
     }
 
+    /// VRAM and OAM take writes only in V-blank or forced blank.
+    fn writes_allowed(&self) -> bool {
+        self.in_vblank || (self.reg(INIDISP) & 0x80) != 0
+    }
+
+    /// Scroll registers take a low byte, then a high byte; only bits 1-0 of
+    /// the high byte count. ASSUMPTION: each register has its own flip-flop.
+    fn write_scroll(&mut self, addr: u16, value: u8) {
+        let slot = usize::from(addr - BG1HOFS);
+        if let Some(low) = self.scroll_low[slot].take() {
+            self.scroll[slot] = u16::from(low) | (u16::from(value & 0x03) << 8);
+        } else {
+            self.scroll_low[slot] = Some(value);
+        }
+    }
+
     fn reg(&self, addr: u16) -> u8 {
         self.regs[reg_index(addr)]
     }
@@ -191,6 +230,10 @@ impl Ppu {
     }
 
     fn write_oam_data(&mut self, value: u8) {
+        // ASSUMPTION: a blocked write changes nothing, not even the address.
+        if !self.writes_allowed() {
+            return;
+        }
         let addr = self.oam_addr;
         if addr < LOW_TABLE_BYTES {
             if addr.is_multiple_of(2) {
@@ -231,6 +274,10 @@ impl Ppu {
     }
 
     fn write_vram(&mut self, high: bool, value: u8) {
+        // ASSUMPTION: a blocked write changes nothing, not even the address.
+        if !self.writes_allowed() {
+            return;
+        }
         self.vram.set_byte(self.vram_addr, high, value);
         if self.vram_increments_on_high() == high {
             self.vram_addr = self.vram_addr.wrapping_add(self.vram_step()) & VRAM_WORD_MASK;
@@ -282,6 +329,11 @@ impl Ppu {
         w.put_u8(self.m7_latch);
         w.put_u16(self.m7a as u16);
         w.put_u8(self.m7b as u8);
+        w.put_bool(self.in_vblank);
+        for (value, low) in self.scroll.iter().zip(self.scroll_low.iter()) {
+            w.put_u16(*value);
+            put_opt(w, *low);
+        }
     }
 
     pub fn parse(r: &mut StateReader) -> Result<Self, StateError> {
@@ -305,6 +357,11 @@ impl Ppu {
         ppu.m7_latch = r.get_u8()?;
         ppu.m7a = r.get_u16()? as i16;
         ppu.m7b = r.get_u8()? as i8;
+        ppu.in_vblank = r.get_bool()?;
+        for (value, low) in ppu.scroll.iter_mut().zip(ppu.scroll_low.iter_mut()) {
+            *value = r.get_u16()?;
+            *low = get_opt(r)?;
+        }
         Ok(ppu)
     }
 }

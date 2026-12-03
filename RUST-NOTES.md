@@ -379,3 +379,69 @@ Known gaps:
 - Concepts: a match guard (`_ if cond =>`) selects an arm by a condition instead of a fixed pattern. Ownership of a register range stays inside the PPU module. `Bus` holds `Ppu` as a field, so save and load use the same two phases as every other component.
 - Not modelled yet: the OAM and VRAM write windows (7c), `$2137`, `$2139/$213A` reads, `$213C–$213F`, HDMA into PPU registers, and DMA into the APU ports `$2140–$2143`.
 - Concept: an associated function has no `self` and is called as `Type::name(args)`. A method takes `&self` and is called as `value.name(args)`. `Ppu::owns` checks only the address, so it is an associated function.
+
+## Milestone 7c: background renderer
+
+BG mode 1 is drawn into a 256 x 224 framebuffer of BGR555 words, one line at a
+time, at each line's scanline start. The PPU also gets scroll write-twice
+latches, a V-blank/forced-blank gate for VRAM and OAM, and `get_framebuffer()`
+returns the picture as bytes. Other modes draw the backdrop only.
+
+### Concepts
+
+- **Copy out, then borrow mutably.** `render_line` takes `&mut self` because it
+  writes the framebuffer. It first reads every register and VRAM value into
+  local copies. `Layer` derives `Copy`, so the three layers are plain values.
+  Only then does it borrow `self.fb` mutably. A helper method like
+  `self.mode1_layers()` borrows all of `self`, so it must finish before the
+  framebuffer is borrowed. Copying the results into locals makes that order
+  obvious.
+- **`Option` for transparency.** `Layer::sample` returns `Option<(u8, bool)>`.
+  `None` means the layer is transparent at that pixel. `Some` carries the colour
+  index and the tile's priority bit. The compiler forces every caller to handle
+  `None`.
+- **Tables as data.** `ORDER_NORMAL` and `ORDER_BG3_TOP` are constant arrays of
+  `(layer, high_priority)` pairs. The front-to-back order is data, not nested
+  `if`s, so it reads top to bottom.
+- **`usize::from` instead of `as`.** `usize::from(line)` can only widen, so it
+  cannot silently truncate. `as` can.
+- **`debug_assert!` versus `if`.** `render_line` trusts its caller and checks
+  `line < FB_HEIGHT` with `debug_assert!`, which costs nothing in release builds.
+  The frame code checks with a plain `if`, which always runs.
+- **Comparing large structs.** `Ppu` derives `PartialEq`, and that now includes
+  the 114,688-byte framebuffer. Tests compare fields, not whole `Ppu` values.
+- **Clippy and helpers.** `chunks_exact_mut` triggered a lint on the pixel-pair
+  loop. A small `put_pixel` helper fixed it without `#[allow]`.
+
+### Lessons
+
+- A test that expects one layer to win must check the priority bit on every
+  tile involved, not only the layer order. The first BG3 test failed because its
+  BG3 tile had no priority bit. The renderer was correct, and the test was wrong.
+- Several layout constants in part 1 were wrong when written from memory. Each
+  one is listed below and stays ASSUMPTION until checked against a second source.
+
+### ASSUMPTION list (7c)
+
+1. BGMODE bit 3 (`0x08`) puts BG3 on top.
+2. BGMODE bits 4 to 7 (`0x10`, `0x20`, `0x40`, `0x80`) select 16 x 16 tiles for BG1 to BG4.
+3. BGnSC bits 7 to 2 give the tilemap base in 2 KB steps: `(value & 0xFC) << 9`.
+4. BGnSC bit 0 makes the map 2 tiles wide, and bit 1 makes it 2 tiles tall.
+5. BGnNBA nibble x 8 KB: `nibble << 13`.
+6. Tilemap entry: bits 9 to 0 tile, 12 to 10 palette, 13 priority, 14 horizontal flip, 15 vertical flip.
+7. 4bpp tile: planes 0 and 1 in the first 16 bytes, planes 2 and 3 in the next 16. Each row is one word per plane pair.
+8. 2bpp tile: 16 bytes, one word per row.
+9. Palette index: `(palette << bpp) | colour`.
+10. Mode 1 front-to-back order, with BG3 on top: BG3 high, BG1 high, BG2 high, BG1 low, BG2 low, BG3 low. Without BG3 on top: BG1 high, BG2 high, BG3 high, BG1 low, BG2 low, BG3 low.
+11. Brightness is `channel x level / 15` with integer division. Hardware rounding may differ.
+12. Forced blank (INIDISP bit 7) outputs black.
+13. VRAM and OAM writes are refused unless in V-blank or forced blank. The register sheet states this for OAM. Applying it to VRAM is an assumption.
+14. A line is drawn from the state at its ScanlineStart. A mid-line write shows on the next line. Hardware may latch differently.
+15. Framebuffer rows are lines 0 to 223. Line 224 is not drawn. V-blank starts at line 225.
+16. Scroll registers are 10 bits: low byte, then high byte with bits 1 and 0 only. Each register has its own latch.
+17. The framebuffer is not saved in a state. It is redrawn every line.
+
+### Results
+
+- Rust: 243 passed (242 plus `visible_lines_draw_and_vblank_opens_video_writes`).
+- Pytest: 66 passed (61 plus 5 in `tests/test_render.py`).

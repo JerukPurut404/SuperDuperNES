@@ -1,4 +1,5 @@
-//! Frame timing: scanline starts, H-blank, V-blank, and timer compare points.
+//! Frame timing: scanline starts, H-blank, V-blank, timer compare points,
+//! and the drawing of each visible line.
 //!
 //! Each event sits on the master clock. Its line and dot come from its
 //! scheduled time (`at`), not from the clock when it was handled. So no line
@@ -8,11 +9,15 @@
 //! so the frame clock runs until the scheduler is cleared. `Machine::new` and
 //! `load_rom` do not start it.
 //!
+//! Lines 0 to 223 are drawn at their ScanlineStart, from the register and
+//! VRAM state at that moment. A write made during a line shows on the next line.
+//!
 //! ASSUMPTION: 1364 master clocks per line (341 dots x 4), 262 lines per frame,
 //! V-blank from line 225, H-blank from dot 274. Real hardware alternates short
 //! and long lines in some modes; that is not modeled.
 
 use crate::machine::Machine;
+use crate::ppu::render::FB_HEIGHT;
 use crate::scheduler::EventKind;
 
 const DOT_CLOCKS: u64 = 4;
@@ -54,9 +59,18 @@ impl Machine {
         self.bus.sysregs.on_scanline_start();
         if line == 0 {
             self.bus.sysregs.on_vblank_end();
+            self.bus.ppu.set_in_vblank(false);
         }
         if line == VBLANK_LINE {
             self.scheduler.schedule(at, EventKind::Vblank);
+            self.bus.ppu.set_in_vblank(true);
+        }
+
+        // Draw the line from the state at this moment. Rows past the visible
+        // picture are skipped.
+        let row = usize::from(line);
+        if row < FB_HEIGHT {
+            self.bus.ppu.render_line(row);
         }
 
         // An H compare can match at any dot, so it gets its own Hblank event.
@@ -100,6 +114,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ppu::render::FB_WIDTH;
     use crate::sysregs::{HTIME_LOW, HVBJOY, NMITIMEN, RDNMI, TIMEUP, VTIME_LOW};
 
     /// Reads a register without costing time.
@@ -188,5 +203,40 @@ mod tests {
         assert_eq!(peek(&m, TIMEUP), 0);
         m.idle(1);
         assert_eq!(peek(&m, TIMEUP), 0x80);
+    }
+
+    #[test]
+    fn visible_lines_draw_and_vblank_opens_video_writes() {
+        // Register addresses are repeated here because the ppu module keeps
+        // its constants private.
+        const INIDISP: u16 = 0x2100;
+        const CGADD: u16 = 0x2121;
+        const CGDATA: u16 = 0x2122;
+        const VMADDL: u16 = 0x2116;
+        const VMDATAL: u16 = 0x2118;
+
+        let mut m = Machine::new();
+        m.start_video();
+        m.bus.ppu.write(INIDISP, 0x0F); // screen on, full brightness
+        m.bus.ppu.write(CGADD, 0);
+        m.bus.ppu.write(CGDATA, 0x1F); // backdrop: pure red
+        m.bus.ppu.write(CGDATA, 0x00);
+
+        // Line 10 is drawn during the visible part of the frame.
+        m.idle(10 * LINE_CLOCKS + 1);
+        let row = 10 * FB_WIDTH * 2;
+        assert_eq!(&m.bus.ppu.framebuffer()[row..row + 2], &[0x1F, 0x00]);
+
+        // VRAM writes are refused while the screen is being drawn.
+        m.bus.ppu.write(VMADDL, 0);
+        m.bus.ppu.write(VMDATAL, 0xAA);
+        assert_eq!(m.bus.ppu.vram()[0], 0);
+
+        // Line 225 starts V-blank, and the write goes through.
+        let now = m.clock();
+        m.idle(vblank_clock() + 1 - now);
+        m.bus.ppu.write(VMADDL, 0);
+        m.bus.ppu.write(VMDATAL, 0xAA);
+        assert_eq!(m.bus.ppu.vram()[0], 0xAA);
     }
 }

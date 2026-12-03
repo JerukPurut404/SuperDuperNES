@@ -195,6 +195,12 @@ impl PyMachine {
         PyBytes::new_bound(py, self.inner.bus.ppu.oam())
     }
 
+    /// The last rendered picture: 256 x 224 BGR555 words, little-endian.
+    /// Rows past the drawn lines stay black.
+    fn get_framebuffer<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, self.inner.bus.ppu.framebuffer())
+    }
+
     fn start_video(&mut self) {
         self.inner.start_video();
     }
