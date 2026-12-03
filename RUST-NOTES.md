@@ -240,3 +240,40 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
   written out.
 - **`[u16; 4]` derives `Default`.** Arrays up to length 32 implement `Default`
   when their element does, so `SysRegs` can derive it.
+
+
+## Milestone 5: system registers and frame events
+
+- **Timing from the event's own time.** `on_scanline_start(at)` derives the line
+  from `at`, the time the event was scheduled for, not from the clock. The clock
+  can be past `at` when an access crosses the event, so the clock would give the
+  wrong line. Deriving it from `at` also means no line counter is saved in states.
+- **`div_ceil`** rounds up to the next multiple. `start_video` uses it to start
+  the frame clock on a line boundary.
+- **`Option::filter`** keeps a value only when a condition holds. It returns
+  `None` otherwise, so the `if let` body runs only for useful dots.
+- **`std::mem::take`** returns the current value and leaves `Default` behind.
+  `take_requests` uses it to drain the pending interrupt requests in one step.
+- **Field privacy follows modules.** A private field is visible to its own module
+  and that module's children. `apply_requests` lives in `cpu/access.rs` because
+  that file sits under `cpu/`, so it can touch the CPU's interrupt fields.
+  `frame.rs` cannot, so its tests check the register flags instead.
+- **`u64::from(u16)`** widens a value without `as`. Widening is lossless, so the
+  conversion can't silently truncate.
+- **Two-phase load extended.** The `SREG` chunk is parsed in phase 1 and assigned
+  in phase 2 with the other components. A failure in any chunk leaves the machine unchanged.
+- **Handlers shared by two paths.** `idle` and the CPU path both call `on_event`.
+  One place defines what an event does, so the two paths cannot drift apart.
+
+ASSUMPTION items (also marked in code):
+- 1364 master clocks per line, 262 lines per frame (no short or long lines).
+- V-blank from line 225; H-blank from dot 274; line 0 clears the V-blank flags.
+- A timer IRQ asserts at the compare dot. V-only timers match at dot 0.
+
+Known gaps:
+- Acknowledging TIMEUP ($4211) clears the flag, but a latched `cpu.irq_pending`
+  stays set. The CPU still takes the IRQ. Fix when IRQ becomes level-triggered.
+- The H-compare value is read when each line starts. Changing HTIME mid-line may
+  miss that line's match.
+- `start_video` must be called by the frontend after `load_rom`. Nothing starts
+  the frame clock by itself.

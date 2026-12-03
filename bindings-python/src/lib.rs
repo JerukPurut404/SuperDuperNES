@@ -174,6 +174,16 @@ impl PyMachine {
         self.inner.start_video();
     }
 
+    fn set_buttons(&mut self, pad: usize, bits: u16) -> PyResult<()> {
+        if self.inner.set_buttons(pad, bits) {
+            Ok(())
+        } else {
+            Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "controller index must be 0-3; got {pad}"
+            )))
+        }
+    }
+
     fn load_state(&mut self, data: &[u8]) -> PyResult<()> {
         self.inner
             .load_state(data)

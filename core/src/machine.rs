@@ -40,6 +40,16 @@ impl Machine {
     pub fn clock(&self) -> u64 {
         self.bus.clock
     }
+    /// Sets the controller state for pad `pad` (0–3). The value reaches the
+    /// JOYn registers at the start of the next V-blank, if auto-joypad is on.
+    /// Returns false when `pad` is out of range.
+    pub fn set_buttons(&mut self, pad: usize, bits: u16) -> bool {
+        if pad >= 4 {
+            return false;
+        }
+        self.bus.sysregs.set_buttons(pad, bits);
+        true
+    }
 
     /// Advances the clock by `cycles` with no CPU activity. Returns the events
     /// that fired as (scheduled_time, kind) pairs in firing order. Each event's
