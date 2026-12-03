@@ -117,3 +117,39 @@ One entry per Rust concept introduced in Milestone 1, with the reason we used it
 - Decimal ADC: V is the signed-overflow formula applied to the decimal result.
 - Decimal SBC: V comes from the binary subtraction.
 - Decimal N and Z come from the decimal result (65C02/65816 behaviour, as I recall it).
+
+## Milestone 3a: opcode dispatch
+
+- **One `impl` block across several modules.** `Machine` methods live in `instructions/mod.rs`, `modes.rs`, `ops.rs`, `flow.rs`, and `stack.rs`. `pub(super)` makes a method visible to the parent module and its siblings, so the files can call each other without making everything public.
+- **The `match` is the opcode table.** Each arm names the operation and the addressing mode. That makes it easy to check against a datasheet line by line.
+- **`Result<(), Unimplemented>` makes "not written yet" visible.** An unknown opcode returns an error with its address. It never silently does nothing.
+- **`let regs = self.cpu.regs;` copies a small `Copy` struct.** Indirect addressing needs both `&mut self` (to read memory) and the registers. The copy means the borrow checker never sees two overlapping borrows.
+- **`unreachable!` is for impossible cases.** The dispatch never passes `Immediate` to the address helper, so a panic there would mean a code bug. It is not a runtime error path.
+- **`value as u8` truncates on purpose.** It is safe only where the dropped bits are meant to go. The comments say so each time.
+- **`wrapping_add_signed` and `swap_bytes`** are methods on the integer types. They wrap instead of panicking on overflow.
+
+## Milestone 3b: branches, stack, jumps
+
+- **Two-phase borrows.** `self.branch_8(!self.cpu.regs.flag_z)` compiles. Rust evaluates the argument, which reads `self`, before the mutable borrow for the method call takes effect. If it ever does not compile, bind the flag to a local first.
+- **Sign extension.** `fetch8() as i8 as i16` first reinterprets the byte as signed, then widens it. Going straight to `i16` would zero-extend it.
+- **Page-cross detection.** `(old ^ new) & 0xFF00 != 0` is true when the high bytes differ. XOR marks the changed bits, and the mask keeps only the high byte.
+- **Shared helpers hide rules.** BRL called `branch_to`, which the 8-bit branches also use. The emulation-mode page penalty applied to BRL and broke its four-cycle count. Fix: give each opcode the timing it needs, and keep shared helpers to the rule they all share. When a test fails on one opcode, check which helper the opcode calls.
+- **Stack pushes go high byte first.** Writing the high byte first means a little-endian read of the stack gives the right value. Pulls read in the reverse order.
+- **`set_nz` exists twice** (in `ops.rs` and `stack.rs`). Merge them into one function in a later cleanup.
+
+## Timing assumptions (unverified, marked ASSUMPTION in code)
+
+- Internal cycles cost the program-region speed (PB:PC).
+- Emulation-mode pointer wrap for (dp), (dp,X), and (dp),Y when DL = 0. Also applies to [dp] in emulation mode, which may not match hardware.
+- Decimal ADC: V uses the signed-overflow formula on the decimal result. Decimal SBC: V comes from the binary subtraction. N and Z come from the decimal result.
+- Page-crossing indexed read: one extra internal cycle.
+- Read-modify-write: one internal cycle between read and write. 16-bit writes low byte first.
+- REP and SEP: one internal cycle each. XCE: one internal cycle.
+- TAX reads all of C when the index is 16-bit, regardless of M.
+- TCS sets no flags. TCD, TDC, and TSC set N/Z from the 16-bit result. XBA sets N/Z from the new low byte.
+- A 16-bit access starting at $FFFF does not wrap inside bank 0 yet.
+- PEI with DL nonzero: the extra cycle is not modelled.
+- Taken branch: one internal cycle. In emulation mode, a page-crossing taken branch adds one more. BRL is 4 cycles with no page penalty.
+- Stack pushes and pulls: PHA is 3 cycles (8-bit) or 4 (16-bit). PLA is 4 or 5. RTS and RTL are 6.
+- JSR (addr,X): the order of pushes and the pointer read is approximated.
+- JSL: 8 cycles. JSR abs: 6 cycles.

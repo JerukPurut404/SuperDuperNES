@@ -10,8 +10,10 @@
 //! Timing assumptions are marked `ASSUMPTION` in code. `grep -rn ASSUMPTION core/src`
 //! lists every one.
 
+pub mod flow;
 pub mod modes;
 pub mod ops;
+pub mod stack;
 
 use crate::cpu::registers::{FLAG_C, FLAG_D, FLAG_I, FLAG_V};
 use crate::machine::Machine;
@@ -162,6 +164,48 @@ impl Machine {
             0x1B => self.tcs(),
             0x3B => self.tsc(),
             0xEB => self.xba(),
+
+            // Branches (flow.rs)
+            0x80 => self.branch_8(true),                  // BRA
+            0x82 => self.branch_long(),                   // BRL
+            0x10 => self.branch_8(!self.cpu.regs.flag_n), // BPL
+            0x30 => self.branch_8(self.cpu.regs.flag_n),  // BMI
+            0x50 => self.branch_8(!self.cpu.regs.flag_v), // BVC
+            0x70 => self.branch_8(self.cpu.regs.flag_v),  // BVS
+            0x90 => self.branch_8(!self.cpu.regs.flag_c), // BCC
+            0xB0 => self.branch_8(self.cpu.regs.flag_c),  // BCS
+            0xD0 => self.branch_8(!self.cpu.regs.flag_z), // BNE
+            0xF0 => self.branch_8(self.cpu.regs.flag_z),  // BEQ
+
+            // Jumps and subroutines (flow.rs)
+            0x4C => self.jmp_absolute(),         // JMP addr
+            0x6C => self.jmp_indirect(),         // JMP (addr)
+            0x7C => self.jmp_indexed_indirect(), // JMP (addr,X)
+            0x5C => self.jmp_long(),             // JML addr
+            0xDC => self.jml_indirect(),         // JML [addr]
+            0x20 => self.jsr_absolute(),         // JSR addr
+            0xFC => self.jsr_indexed_indirect(), // JSR (addr,X)
+            0x22 => self.jsl(),                  // JSL
+            0x60 => self.rts(),                  // RTS
+            0x6B => self.rtl(),                  // RTL
+
+            // Stack (stack.rs)
+            0x48 => self.push_a(),          // PHA
+            0x68 => self.pull_a(),          // PLA
+            0xDA => self.push_index(true),  // PHX
+            0xFA => self.pull_index(true),  // PLX
+            0x5A => self.push_index(false), // PHY
+            0x7A => self.pull_index(false), // PLY
+            0x08 => self.push_p(),          // PHP
+            0x28 => self.pull_p(),          // PLP
+            0x8B => self.push_db(),         // PHB
+            0xAB => self.pull_db(),         // PLB
+            0x0B => self.push_d(),          // PHD
+            0x2B => self.pull_d(),          // PLD
+            0x4B => self.push_pb(),         // PHK
+            0xF4 => self.pea(),             // PEA
+            0xD4 => self.pei(),             // PEI
+            0x62 => self.per(),             // PER
 
             // Flags, width control, NOP
             0x18 => self.change_flags(FLAG_C, false), // CLC
