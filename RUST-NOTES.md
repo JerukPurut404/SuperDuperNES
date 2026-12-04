@@ -528,3 +528,16 @@ header ends a channel for the rest of the frame.
 
 - Rust: 252 passed (251 plus `hdma_time_is_not_lost_when_it_outruns_an_enclosing_idle`).
 - Pytest: 68 passed, unchanged.
+
+## Milestone 6b follow-up: worst-case HDMA frame test
+
+Eight channels, each indirect, mode 4, one-line blocks. Every line reads a header, a 16-bit pointer and four data bytes on every channel: 8 x 64 = 512 clocks per H-blank, the worst case the model allows. That burst can run about 244 clocks past the next line's start.
+
+The test proves each visible line shows its own table entry, on two frames, and that the table restarts and re-reads. A bug that renders a line before its HDMA, or that fails to restart the table, changes the picture.
+
+It does not prove the burst overlaps the next line's start. Python cannot see the clock inside a burst. hdma_time_is_not_lost_when_it_outruns_an_enclosing_idle covers that.
+
+Channel 7 alternates full brightness and black on consecutive lines, so a one-line lag is visible without depending on the brightness rounding rule.
+
+ASSUMPTION: line N of frame F starts at clock F x 357,368 + N x 1364.
+ASSUMPTION: writes to write-only registers $2130-$2133 from channels 0-6 are harmless. The mode 1 renderer does not read them.
