@@ -5,6 +5,7 @@
 //! - All machine state is plain numbers and fixed-size or growable byte storage.
 //! - The public API uses only integers, bools, and byte slices/vectors.
 
+pub mod apu;
 pub mod bus;
 pub mod cpu;
 pub mod dma;

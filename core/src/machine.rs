@@ -8,6 +8,7 @@
 //! values. Only when all of them succeed are the live components replaced, so
 //! a bad state never leaves the machine half-loaded.
 
+use crate::apu::Apu;
 use crate::bus::Bus;
 use crate::cpu::instructions::Unimplemented;
 use crate::cpu::Cpu;
@@ -116,6 +117,10 @@ impl Machine {
         self.bus.ppu.save(&mut ppu);
         out.put_chunk(*b"PPU ", &ppu.into_bytes());
 
+        let mut apu = StateWriter::new();
+        self.bus.apu.save(&mut apu);
+        out.put_chunk(*b"APU ", &apu.into_bytes());
+
         let mut sched = StateWriter::new();
         self.scheduler.save(&mut sched);
         out.put_chunk(*b"SCHD", &sched.into_bytes());
@@ -153,6 +158,9 @@ impl Machine {
         let mut ppu_in = input.get_chunk(*b"PPU ")?;
         let ppu = Ppu::parse(&mut ppu_in)?;
 
+        let mut apu_in = input.get_chunk(*b"APU ")?;
+        let apu = Apu::parse(&mut apu_in)?;
+
         let mut sched_in = input.get_chunk(*b"SCHD")?;
         let mut scheduler = Scheduler::default();
         scheduler.load(&mut sched_in)?;
@@ -163,6 +171,7 @@ impl Machine {
         self.bus.sysregs = sysregs;
         self.bus.dma = dma;
         self.bus.ppu = ppu;
+        self.bus.apu = apu;
         self.scheduler = scheduler;
         Ok(())
     }

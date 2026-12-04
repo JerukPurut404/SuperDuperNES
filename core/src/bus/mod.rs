@@ -13,6 +13,7 @@ pub mod header;
 pub mod lorom;
 pub mod sram;
 
+use crate::apu::{Apu, APU_FIRST, APU_LAST};
 use crate::dma::{Dma, DMA_FIRST, DMA_LAST, HDMAEN, MDMAEN};
 use crate::ppu::Ppu;
 use crate::state::{StateError, StateReader, StateWriter};
@@ -81,6 +82,8 @@ pub struct Bus {
     pub dma: Dma,
     // PPU registers and video memory. Public for the frame code and tests.
     pub ppu: Ppu,
+    /// SPC700 side of the CPU ports, audio RAM, and the DSP register file.
+    pub apu: Apu,
     /// Channels selected by $420B writes that have not started yet.
     /// The machine takes this after each write.
     dma_request: u8,
@@ -107,6 +110,7 @@ impl Bus {
             sysregs: SysRegs::default(),
             dma: Dma::default(),
             ppu: Ppu::default(),
+            apu: Apu::new(),
             dma_request: 0,
             pending: Requests::default(),
             // Allocated once here. Hot-path code never allocates.
@@ -127,6 +131,7 @@ impl Bus {
         self.sysregs = SysRegs::default();
         self.dma = Dma::default();
         self.ppu = Ppu::default();
+        self.apu = Apu::starting_at(self.clock);
         self.dma_request = 0;
         self.wram_addr = 0;
         self.rom = if image.len() % 1024 == 512 {
@@ -266,6 +271,10 @@ impl Bus {
         match offset {
             WMDATA => Some(self.wram_port_read()),
             DMA_FIRST..=DMA_LAST => self.dma.read(offset),
+            APU_FIRST..=APU_LAST => Some(
+                self.apu
+                    .cpu_read(usize::from(offset - APU_FIRST), self.clock),
+            ),
             _ if Ppu::owns(offset) => self.ppu.read(offset),
             _ => self.sysregs.read(offset),
         }
@@ -281,6 +290,10 @@ impl Bus {
             MDMAEN => self.dma_request |= value,
             HDMAEN => self.dma.hdmaen = value,
             DMA_FIRST..=DMA_LAST => self.dma.write(offset, value),
+            APU_FIRST..=APU_LAST => {
+                self.apu
+                    .cpu_write(usize::from(offset - APU_FIRST), value, self.clock);
+            }
             _ if Ppu::owns(offset) => self.ppu.write(offset, value),
             _ => {
                 let requests = self.sysregs.write(offset, value);
@@ -294,6 +307,7 @@ impl Bus {
         match offset {
             WMDATA => Some(self.wram[self.wram_addr as usize]),
             DMA_FIRST..=DMA_LAST => self.dma.read(offset),
+            APU_FIRST..=APU_LAST => Some(self.apu.peek_cpu(usize::from(offset - APU_FIRST))),
             _ if Ppu::owns(offset) => self.ppu.peek(offset),
             _ => self.sysregs.peek(offset),
         }

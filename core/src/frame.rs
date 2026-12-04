@@ -59,6 +59,7 @@ impl Machine {
         // H-blank starts at a fixed dot on every line.
         self.scheduler
             .schedule(at + u64::from(HBLANK_DOT) * DOT_CLOCKS, EventKind::Hblank);
+        self.bus.apu.catch_up(at);
 
         self.bus.sysregs.on_scanline_start();
         if line == 0 {

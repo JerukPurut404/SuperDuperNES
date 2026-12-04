@@ -549,3 +549,32 @@ clock was already running. Two calls gave two chains, and each line ran twice.
 The fix asks the scheduler whether a ScanlineStart is already pending. Lesson: a
 function that starts a repeating process must check that the process is not
 already running, because callers can invoke it more than once.
+
+
+## Milestone A1: APU skeleton (ports, RAM, clock accumulator)
+
+The APU has no instructions yet. It has four things: the two port latch
+directions, 64 KB of audio RAM, the $F0-$FF page, and a clock accumulator.
+
+Rust concepts:
+- Integer accumulator for the clock. Floats would make the result depend on
+  rounding and call order. With integers, the total depends only on the master
+  time, and a test checks that splitting the catch-up gives the same result.
+- Range patterns in `match` (`SPC_PORT_FIRST..=SPC_PORT_LAST`) with `const`
+  names. Constants work as pattern bounds, so the address map reads like the
+  datasheet.
+- Arrays longer than 32 elements do not implement `Default`, so `[u8; 128]` is
+  built with `[0; DSP_REGS]` in a constructor.
+- `new()` with no arguments needs a matching `Default` impl. Clippy requires it
+  (`new_without_default`), so `impl Default for Apu` calls `new()`.
+- `let index = self.dsp_index(); self.dsp_regs[index] = value;` splits a
+  method call from the write, so the borrow checker sees one borrow at a time.
+
+ASSUMPTIONS (A1):
+- SPC700 clock 1.024 MHz from a 24.576 MHz crystal /24; master 945/44 MHz; ratio 5632/118125.
+- Power-on: ports and $F0-$FF storage read zero.
+- $F0-$FF bytes other than ports and DSP path are placeholders.
+- DSP address bit 7 ignored.
+- $FFC0-$FFFF is RAM until the IPL is mapped (A3).
+- Port writes take effect immediately.
+- SPC clock catches up at CPU port access and at each scanline start.
