@@ -1,10 +1,16 @@
 //! The audio processing unit: the SPC700 with its 64 KB of audio RAM, the four
-//! CPU ports, the $F0-$FF I/O page, and the S-DSP register file.
+//! CPU ports, the $F0-$FF I/O page, the three timers, and the S-DSP register file.
 //!
 //! Timing: the SPC700 runs whole instructions. `catch_up` runs them until the
 //! SPC has reached the master-clock time it is owed. The last instruction can
 //! run past that time by up to MAX_INSTRUCTION_CYCLES - 1 cycles. The extra
 //! cycles are kept, so the next catch-up runs that much less.
+//!
+//! Timers: `advance_ran` moves the SPC cycle count forward and ticks each timer
+//! for every period boundary crossed. The timers also run while the SPC is
+//! halted.
+//! ASSUMPTION: a timer change made by an instruction takes effect when that
+//! instruction ends.
 //!
 //! Halts: SLEEP and STOP halt the SPC700 until reset. Time keeps passing, but
 //! no instruction runs.
@@ -18,10 +24,12 @@
 
 pub mod clock;
 pub mod spc700;
+pub mod timers;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use clock::SpcClock;
 use spc700::{Spc700, SpcBus, Unimplemented};
+use timers::{Timer, PERIODS};
 
 /// CPU-side port addresses.
 pub const APU_FIRST: u16 = 0x2140;
@@ -34,12 +42,27 @@ const DSP_REGS: usize = 128;
 pub const MAX_INSTRUCTION_CYCLES: u64 = 12;
 
 /// SPC700-side addresses.
-const IO_FIRST: u16 = 0x00F0;
-const IO_LAST: u16 = 0x00FF;
+const TEST: u16 = 0x00F0;
+const CONTROL: u16 = 0x00F1;
 const DSP_ADDR: u16 = 0x00F2;
 const DSP_DATA: u16 = 0x00F3;
 const SPC_PORT_FIRST: u16 = 0x00F4;
 const SPC_PORT_LAST: u16 = 0x00F7;
+const AUX_FIRST: u16 = 0x00F8;
+const AUX_LAST: u16 = 0x00F9;
+const DIVIDER_FIRST: u16 = 0x00FA;
+const DIVIDER_LAST: u16 = 0x00FC;
+const OUTPUT_FIRST: u16 = 0x00FD;
+const OUTPUT_LAST: u16 = 0x00FF;
+
+/// Power-on values, from the reference.
+const TEST_POWER_ON: u8 = 0x0A;
+const CONTROL_POWER_ON: u8 = 0xB0;
+
+/// $F1 bit 4 clears the CPU-to-SPC latches for $F4 and $F5.
+const CONTROL_CLEAR_PORTS_01: u8 = 0x10;
+/// $F1 bit 5 clears the CPU-to-SPC latches for $F6 and $F7.
+const CONTROL_CLEAR_PORTS_23: u8 = 0x20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Apu {
@@ -54,11 +77,15 @@ pub struct Apu {
     cpu_to_spc: [u8; 4],
     /// Written by the SPC700 at $F4-$F7; read by the CPU at $2140-$2143.
     spc_to_cpu: [u8; 4],
-    /// Raw storage for $F0-$FF. Entries 2 to 7 are never used, because $F2/$F3
-    /// and $F4-$F7 have their own fields above.
-    /// Placeholder: $F0 test, $F1 control, timers, and counters have no
-    /// behaviour yet.
-    io_page: [u8; 16],
+    /// $F0. Stored only: the reference says software should never change it.
+    test: u8,
+    /// $F1. Bits 0-2 switch the timers; bits 4-5 clear the input latches.
+    /// Bit 7 is stored; the IPL mapping waits for A3.
+    control: u8,
+    /// $F8-$F9. Plain storage in the SNES.
+    aux: [u8; 2],
+    /// Timers 0, 1 and 2. Their dividers are $FA-$FC and their outputs $FD-$FF.
+    timers: [Timer; 3],
     dsp_addr: u8,
     dsp_regs: [u8; DSP_REGS],
 }
@@ -79,10 +106,14 @@ impl Apu {
             fault: None,
             // Allocated once. The hot path never allocates.
             aram: vec![0; ARAM_SIZE],
-            // ASSUMPTION: every port and register powers on as zero.
+            // ASSUMPTION: the ports, dividers, outputs and DSP registers power
+            // on as zero. TEST and CONTROL power on at their reference values.
             cpu_to_spc: [0; 4],
             spc_to_cpu: [0; 4],
-            io_page: [0; 16],
+            test: TEST_POWER_ON,
+            control: CONTROL_POWER_ON,
+            aux: [0; 2],
+            timers: [Timer::default(); 3],
             dsp_addr: 0,
             dsp_regs: [0; DSP_REGS],
         };
@@ -101,7 +132,7 @@ impl Apu {
         let owed = self.clock.cycles();
         if self.fault.is_some() {
             // Faulted: time still passes, but no instruction runs.
-            self.ran = self.ran.max(owed);
+            self.advance_ran(owed);
             return;
         }
         // Rust does not allow `self.cpu` and `self` to be borrowed mutably at
@@ -109,19 +140,42 @@ impl Apu {
         let mut cpu = std::mem::take(&mut self.cpu);
         while self.ran < owed && !cpu.halted {
             match cpu.step(self) {
-                Ok(cycles) => self.ran += u64::from(cycles),
+                Ok(cycles) => {
+                    let to = self.ran + u64::from(cycles);
+                    self.advance_ran(to);
+                }
                 Err(fault) => {
                     self.fault = Some(fault);
-                    self.ran = self.ran.max(owed);
+                    self.advance_ran(owed);
                     break;
                 }
             }
         }
         // Halted: the rest of the owed time passes with no instruction.
         if cpu.halted {
-            self.ran = self.ran.max(owed);
+            self.advance_ran(owed);
         }
         self.cpu = cpu;
+    }
+
+    /// Moves the SPC cycle count forward to `to`, ticking the timers across
+    /// the gap. Earlier values do nothing.
+    fn advance_ran(&mut self, to: u64) {
+        if to > self.ran {
+            let from = self.ran;
+            self.ran = to;
+            self.tick_timers(from, to);
+        }
+    }
+
+    /// Ticks each timer once for every period boundary between `from` and `to`.
+    fn tick_timers(&mut self, from: u64, to: u64) {
+        for (timer, period) in self.timers.iter_mut().zip(PERIODS.iter().copied()) {
+            let boundaries = to / period - from / period;
+            for _ in 0..boundaries {
+                timer.tick();
+            }
+        }
     }
 
     /// SPC700 cycles advanced so far: whole instructions run, plus time spent
@@ -156,13 +210,21 @@ impl Apu {
         self.spc_to_cpu[index]
     }
 
-    /// SPC700-side read of ARAM or the $F0-$FF page.
+    /// Side-effect-free read of ARAM or the $F0-$FF page. A timer output is
+    /// returned without being cleared; the SPC700's own reads clear it (see
+    /// `SpcBus::read`).
     pub fn spc_read(&self, addr: u16) -> u8 {
         match addr {
             SPC_PORT_FIRST..=SPC_PORT_LAST => self.cpu_to_spc[usize::from(addr - SPC_PORT_FIRST)],
             DSP_ADDR => self.dsp_addr,
             DSP_DATA => self.dsp_regs[self.dsp_index()],
-            IO_FIRST..=IO_LAST => self.io_page[usize::from(addr - IO_FIRST)],
+            TEST => self.test,
+            CONTROL => self.control,
+            AUX_FIRST..=AUX_LAST => self.aux[usize::from(addr - AUX_FIRST)],
+            DIVIDER_FIRST..=DIVIDER_LAST => {
+                self.timers[usize::from(addr - DIVIDER_FIRST)].divider()
+            }
+            OUTPUT_FIRST..=OUTPUT_LAST => self.timers[usize::from(addr - OUTPUT_FIRST)].output(),
             _ => self.aram[usize::from(addr)],
         }
     }
@@ -178,8 +240,33 @@ impl Apu {
                 let index = self.dsp_index();
                 self.dsp_regs[index] = value;
             }
-            IO_FIRST..=IO_LAST => self.io_page[usize::from(addr - IO_FIRST)] = value,
+            TEST => self.test = value,
+            CONTROL => self.write_control(value),
+            AUX_FIRST..=AUX_LAST => self.aux[usize::from(addr - AUX_FIRST)] = value,
+            DIVIDER_FIRST..=DIVIDER_LAST => {
+                self.timers[usize::from(addr - DIVIDER_FIRST)].set_divider(value);
+            }
+            // The timer outputs are read-only. ASSUMPTION: writes are ignored.
+            OUTPUT_FIRST..=OUTPUT_LAST => {}
             _ => self.aram[usize::from(addr)] = value,
+        }
+    }
+
+    /// $F1: bits 0-2 switch the timers on or off. Bits 4 and 5 clear the
+    /// CPU-to-SPC latches. Bit 7 is stored only.
+    fn write_control(&mut self, value: u8) {
+        self.control = value;
+        for (index, timer) in self.timers.iter_mut().enumerate() {
+            let mask = 1u8 << index;
+            timer.enable((value & mask) != 0);
+        }
+        if (value & CONTROL_CLEAR_PORTS_01) != 0 {
+            self.cpu_to_spc[0] = 0;
+            self.cpu_to_spc[1] = 0;
+        }
+        if (value & CONTROL_CLEAR_PORTS_23) != 0 {
+            self.cpu_to_spc[2] = 0;
+            self.cpu_to_spc[3] = 0;
         }
     }
 
@@ -207,7 +294,12 @@ impl Apu {
         out.put_u16(address);
         out.put_bytes(&self.cpu_to_spc);
         out.put_bytes(&self.spc_to_cpu);
-        out.put_bytes(&self.io_page);
+        out.put_u8(self.test);
+        out.put_u8(self.control);
+        out.put_bytes(&self.aux);
+        for timer in &self.timers {
+            timer.save(out);
+        }
         out.put_u8(self.dsp_addr);
         out.put_bytes(&self.dsp_regs);
         out.put_bytes(&self.aram);
@@ -244,8 +336,15 @@ impl Apu {
         cpu_to_spc.copy_from_slice(&input.get_bytes(4)?);
         let mut spc_to_cpu = [0u8; 4];
         spc_to_cpu.copy_from_slice(&input.get_bytes(4)?);
-        let mut io_page = [0u8; 16];
-        io_page.copy_from_slice(&input.get_bytes(16)?);
+        let test = input.get_u8()?;
+        let control = input.get_u8()?;
+        let mut aux = [0u8; 2];
+        aux.copy_from_slice(&input.get_bytes(2)?);
+        let timers = [
+            Timer::parse(input)?,
+            Timer::parse(input)?,
+            Timer::parse(input)?,
+        ];
         let dsp_addr = input.get_u8()?;
         let mut dsp_regs = [0u8; DSP_REGS];
         dsp_regs.copy_from_slice(&input.get_bytes(DSP_REGS)?);
@@ -259,7 +358,10 @@ impl Apu {
             aram,
             cpu_to_spc,
             spc_to_cpu,
-            io_page,
+            test,
+            control,
+            aux,
+            timers,
             dsp_addr,
             dsp_regs,
         })
@@ -268,7 +370,14 @@ impl Apu {
 
 impl SpcBus for Apu {
     fn read(&mut self, addr: u16) -> u8 {
-        self.spc_read(addr)
+        match addr {
+            // Reading a timer output clears it. This is the SPC700's read path;
+            // `spc_read` is the side-effect-free one.
+            OUTPUT_FIRST..=OUTPUT_LAST => {
+                self.timers[usize::from(addr - OUTPUT_FIRST)].take_output()
+            }
+            _ => self.spc_read(addr),
+        }
     }
 
     fn write(&mut self, addr: u16, value: u8) {
@@ -355,6 +464,122 @@ mod tests {
         bus.load_rom(&[0u8; 0x8000]);
         assert_eq!(bus.apu.spc_read(0x00F5), 0);
         assert_eq!(bus.peek(0x00_2141), 0);
+    }
+
+    #[test]
+    fn test_and_control_power_on_to_their_reference_values() {
+        let apu = Apu::new();
+        assert_eq!(apu.spc_read(0x00F0), 0x0A);
+        assert_eq!(apu.spc_read(0x00F1), 0xB0);
+        assert_eq!(apu.spc_read(0x00FA), 0x00);
+        assert_eq!(apu.spc_read(0x00FD), 0x00);
+    }
+
+    #[test]
+    fn write_only_and_ram_like_ports_read_back_the_last_write() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x00F0, 0x12);
+        apu.spc_write(0x00F8, 0x34);
+        apu.spc_write(0x00F9, 0x56);
+        apu.spc_write(0x00FB, 0x78);
+        assert_eq!(apu.spc_read(0x00F0), 0x12);
+        assert_eq!(apu.spc_read(0x00F8), 0x34);
+        assert_eq!(apu.spc_read(0x00F9), 0x56);
+        assert_eq!(apu.spc_read(0x00FB), 0x78);
+    }
+
+    #[test]
+    fn control_bits_four_and_five_clear_the_cpu_latches() {
+        let mut apu = Apu::new();
+        apu.cpu_to_spc = [1, 2, 3, 4];
+        apu.spc_write(0x00F1, 0x10);
+        assert_eq!(apu.cpu_to_spc, [0, 0, 3, 4]);
+        apu.spc_write(0x00F1, 0x20);
+        assert_eq!(apu.cpu_to_spc, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn timer_zero_counts_every_128_spc_cycles() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x00F1, 0x01); // enable T0
+        apu.spc_write(0x00FA, 0x01); // divide by 1
+        apu.catch_up(8056); // 384 SPC cycles: 192 NOPs from $0000
+        assert_eq!(apu.spc_cycles(), 384);
+        assert_eq!(apu.spc_read(0x00FD), 3);
+    }
+
+    #[test]
+    fn timer_two_ticks_every_16_cycles_and_its_output_wraps() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x00F1, 0x04); // enable T2
+        apu.spc_write(0x00FC, 0x01); // divide by 1
+        apu.catch_up(8056);
+        assert_eq!(apu.spc_cycles(), 384);
+        assert_eq!(apu.spc_read(0x00FF), 8); // 24 ticks, four bits
+    }
+
+    #[test]
+    fn timer_output_clears_on_an_spc_bus_read() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x00F1, 0x01);
+        apu.spc_write(0x00FA, 0x01);
+        apu.catch_up(8056);
+        assert_eq!(apu.read(0x00FD), 3); // SPC read: clears
+        assert_eq!(apu.spc_read(0x00FD), 0);
+    }
+
+    #[test]
+    fn disabling_a_timer_zeroes_its_output() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x00F1, 0x01);
+        apu.spc_write(0x00FA, 0x01);
+        apu.catch_up(8056);
+        assert_eq!(apu.spc_read(0x00FD), 3);
+        apu.spc_write(0x00F1, 0x00);
+        assert_eq!(apu.spc_read(0x00FD), 0);
+    }
+
+    #[test]
+    fn a_store_to_the_timer_output_clears_it_through_its_dummy_read() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x00F1, 0x01);
+        apu.spc_write(0x00FA, 0x01);
+        apu.catch_up(8056);
+        assert_eq!(apu.spc_read(0x00FD), 3);
+        // MOV $FD,A at $0300. The write itself is ignored; the dummy read clears.
+        apu.spc_write(0x0300, 0xC4);
+        apu.spc_write(0x0301, 0xFD);
+        apu.cpu.pc = 0x0300;
+        apu.cpu.a = 0x00;
+        apu.catch_up(9056);
+        assert_eq!(apu.spc_read(0x00FD), 0);
+    }
+
+    #[test]
+    fn halted_time_still_ticks_the_timers() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x0000, 0xEF); // SLEEP
+        apu.spc_write(0x00F1, 0x04); // enable T2
+        apu.spc_write(0x00FC, 0x01); // divide by 1
+        apu.catch_up(8056);
+        assert!(apu.cpu.halted);
+        assert_eq!(apu.spc_cycles(), 384);
+        assert_eq!(apu.spc_read(0x00FF), 8);
+    }
+
+    #[test]
+    fn timers_and_control_survive_a_save_state() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x00F1, 0x05); // T0 and T2
+        apu.spc_write(0x00FA, 0x03);
+        apu.spc_write(0x00FC, 0x07);
+        apu.catch_up(8056);
+        let mut out = StateWriter::new();
+        apu.save(&mut out);
+        let mut input = StateReader::new(out.into_bytes());
+        let restored = Apu::parse(&mut input).expect("parse should succeed");
+        assert_eq!(restored, apu);
+        assert_eq!(restored.spc_read(0x00F1), 0x05);
     }
 
     #[test]

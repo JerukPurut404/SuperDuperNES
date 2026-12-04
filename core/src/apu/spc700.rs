@@ -1,18 +1,31 @@
 //! SPC700 core: registers, PSW, addressing, and the opcodes in this slice.
 //!
 //! The core owns no memory. Every read and write goes through `SpcBus`, so the
-//! same code runs against the real APU (wired in A2) and against a flat test RAM.
+//! same code runs against the real APU and against a flat test RAM.
 //!
 //! Cycle counts come from the Clk column of the reference. With TEST ($F0) at its
 //! power-on value $0A the RAM and I/O wait states are zero, so that column is the
 //! full cost of each instruction.
+//!
+//! Stores read their destination first (a dummy read), except MOV dp,dp and
+//! MOV (X)+,A. MOVW reads only its low byte. The dummy read matters for ports
+//! whose reads have side effects: MOV $FD,A clears timer 0's output.
 
 mod alu;
 mod control;
-/// The SPC700's view of memory. Later slices add read side effects (timer outputs).
+
+/// The SPC700's view of memory. Reads may have side effects (timer outputs clear
+/// on read), so the APU implements this trait rather than exposing plain bytes.
 pub trait SpcBus {
     fn read(&mut self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, value: u8);
+}
+
+/// A store that reads its destination first. The reference marks most stores as
+/// read-modify-write, so the read happens even though its value is discarded.
+fn store_rmw(bus: &mut dyn SpcBus, addr: u16, value: u8) {
+    bus.read(addr);
+    bus.write(addr, value);
 }
 
 pub const FLAG_N: u8 = 0x80;
@@ -23,6 +36,7 @@ pub const FLAG_H: u8 = 0x08;
 pub const FLAG_I: u8 = 0x04;
 pub const FLAG_Z: u8 = 0x02;
 pub const FLAG_C: u8 = 0x01;
+
 /// Cycles charged per step while halted, and for SLEEP and STOP themselves.
 /// ASSUMPTION: the reference gives no cycle count for these two opcodes.
 pub const HALT_CYCLES: u8 = 2;
@@ -343,11 +357,12 @@ impl Spc700 {
                 5
             }
 
-            // Stores (no flags change)
+            // Stores (no flags change). Each reads its destination first, except
+            // MOV dp,dp (FA) and MOV (X)+,A (AF), which have no dummy read.
             0x8F => {
                 let imm = self.fetch(bus);
                 let addr = self.dp(bus);
-                bus.write(addr, imm);
+                store_rmw(bus, addr, imm);
                 5
             }
             0xFA => {
@@ -359,57 +374,57 @@ impl Spc700 {
             }
             0xC4 => {
                 let addr = self.dp(bus);
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 4
             }
             0xD8 => {
                 let addr = self.dp(bus);
-                bus.write(addr, self.x);
+                store_rmw(bus, addr, self.x);
                 4
             }
             0xCB => {
                 let addr = self.dp(bus);
-                bus.write(addr, self.y);
+                store_rmw(bus, addr, self.y);
                 4
             }
             0xD4 => {
                 let addr = self.dp_x(bus);
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 5
             }
             0xDB => {
                 let addr = self.dp_x(bus);
-                bus.write(addr, self.y);
+                store_rmw(bus, addr, self.y);
                 5
             }
             0xD9 => {
                 let addr = self.dp_y(bus);
-                bus.write(addr, self.x);
+                store_rmw(bus, addr, self.x);
                 5
             }
             0xC5 => {
                 let addr = self.fetch16(bus);
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 5
             }
             0xC9 => {
                 let addr = self.fetch16(bus);
-                bus.write(addr, self.x);
+                store_rmw(bus, addr, self.x);
                 5
             }
             0xCC => {
                 let addr = self.fetch16(bus);
-                bus.write(addr, self.y);
+                store_rmw(bus, addr, self.y);
                 5
             }
             0xD5 => {
                 let addr = self.abs_x(bus);
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 6
             }
             0xD6 => {
                 let addr = self.abs_y(bus);
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 6
             }
             0xAF => {
@@ -420,24 +435,24 @@ impl Spc700 {
             }
             0xC6 => {
                 let addr = self.ind_x();
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 4
             }
             0xD7 => {
                 let addr = self.dp_ptr_y(bus);
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 7
             }
             0xC7 => {
                 let addr = self.dp_ptr_x(bus);
-                bus.write(addr, self.a);
+                store_rmw(bus, addr, self.a);
                 7
             }
             0xDA => {
-                // Low byte first; the high byte is at aa+1 inside the page.
+                // MOVW dp,YA. Low byte first; the dummy read covers only the low byte.
                 let aa = self.fetch(bus);
                 let base = self.dp_base();
-                bus.write(base | u16::from(aa), self.a);
+                store_rmw(bus, base | u16::from(aa), self.a);
                 bus.write(base | u16::from(aa.wrapping_add(1)), self.y);
                 5
             }
@@ -565,12 +580,42 @@ mod tests {
         }
     }
 
+    /// Flat RAM that also records every address read, so dummy reads can be checked.
+    struct ReadLog {
+        ram: FlatRam,
+        reads: Vec<u16>,
+    }
+
+    impl SpcBus for ReadLog {
+        fn read(&mut self, addr: u16) -> u8 {
+            self.reads.push(addr);
+            self.ram.at(addr)
+        }
+
+        fn write(&mut self, addr: u16, value: u8) {
+            self.ram.write(addr, value);
+        }
+    }
+
     /// Places `code` at $0200 and runs one instruction there.
     fn run(cpu: &mut Spc700, ram: &mut FlatRam, code: &[u8]) -> u8 {
         ram.put(0x0200, code);
         cpu.pc = 0x0200;
         cpu.step(ram)
             .expect("opcode should be implemented in this slice")
+    }
+
+    /// Like `run`, but through a `ReadLog`, which the caller gets back.
+    fn run_logged(cpu: &mut Spc700, code: &[u8]) -> ReadLog {
+        let mut bus = ReadLog {
+            ram: FlatRam::zeroed(),
+            reads: Vec::new(),
+        };
+        bus.ram.put(0x0200, code);
+        cpu.pc = 0x0200;
+        cpu.step(&mut bus)
+            .expect("opcode should be implemented in this slice");
+        bus
     }
 
     #[test]
@@ -709,6 +754,51 @@ mod tests {
         assert_eq!((cpu.a, cpu.y), (0x34, 0x12));
         assert!(!cpu.flag(FLAG_N));
         assert!(!cpu.flag(FLAG_Z));
+    }
+
+    #[test]
+    fn stores_read_their_destination_first() {
+        let mut cpu = Spc700 {
+            a: 0x77,
+            ..Default::default()
+        };
+        let bus = run_logged(&mut cpu, &[0xC4, 0x40]); // MOV $40,A
+        assert!(bus.reads.contains(&0x0040), "dummy read of $40");
+        assert_eq!(bus.ram.at(0x0040), 0x77);
+    }
+
+    #[test]
+    fn mov_dp_dp_does_not_read_its_destination() {
+        let mut cpu = Spc700::default();
+        let bus = run_logged(&mut cpu, &[0xFA, 0x20, 0x30]);
+        assert!(bus.reads.contains(&0x0020), "source is read");
+        assert!(!bus.reads.contains(&0x0030), "MOV dp,dp has no dummy read");
+    }
+
+    #[test]
+    fn mov_indirect_increment_has_no_dummy_read() {
+        let mut cpu = Spc700 {
+            x: 0x40,
+            a: 0x11,
+            ..Default::default()
+        };
+        let bus = run_logged(&mut cpu, &[0xAF]);
+        assert!(!bus.reads.contains(&0x0040), "MOV (X)+,A has no dummy read");
+        assert_eq!(bus.ram.at(0x0040), 0x11);
+        assert_eq!(cpu.x, 0x41);
+    }
+
+    #[test]
+    fn movw_dummy_reads_only_the_low_byte() {
+        let mut cpu = Spc700 {
+            a: 0x34,
+            y: 0x12,
+            ..Default::default()
+        };
+        let bus = run_logged(&mut cpu, &[0xDA, 0x50]);
+        assert!(bus.reads.contains(&0x0050), "low byte is read");
+        assert!(!bus.reads.contains(&0x0051), "high byte has no dummy read");
+        assert_eq!((bus.ram.at(0x0050), bus.ram.at(0x0051)), (0x34, 0x12));
     }
 
     #[test]

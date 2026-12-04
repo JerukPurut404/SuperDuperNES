@@ -673,3 +673,38 @@ Known gaps and cleanup:
 - The 1-bit flag column (ASSUMPTION 4) needs a check against a source.
 - The 40/13/23/2 split of the 78 opcodes is from my own count, not a counted run. The total 78 comes from 256 minus the 178 done in A2b.
 - Next: A2d, the $F0-$FF I/O page (TEST, CONTROL, timers, counters, and the dummy reads on stores).
+
+## Milestone A2d: $F0-$FF, timers, dummy reads
+
+What changed:
+- `apu/timers.rs` (new): three timers. Each has a divider (the raw $FA-$FC value), a stage counter, and a 4-bit output.
+- `apu/mod.rs`: TEST ($F0) and CONTROL ($F1) stored with their reference power-on values; $F8-$F9 are plain storage; $FA-$FC are dividers; $FD-$FF are outputs. Timers tick as the SPC cycle count advances, including while halted. The APU chunk layout changed, so STATE_VERSION is 15.
+- `apu/spc700.rs`: `store_rmw` reads the destination before writing, for the stores the reference marks read-modify-write.
+- `alu.rs` and `control.rs` are unchanged: their writes already read their target first.
+
+New Rust ideas:
+- Two read paths for one port. `SpcBus::read` (used by the SPC700) can clear a timer output. The inherent `spc_read` (used by peeks) never does, so looking at a port cannot change emulated state.
+- A free function that takes `&mut dyn SpcBus` instead of `&mut self`, used when a helper needs only the bus (`store_rmw`).
+- `derive(Default)` gives divider 0, which the hardware reads as 256. The code computes the period in `period()` instead of treating zero as a plain value.
+- `std::mem::take` on a `u8` returns the old value and leaves zero. That is exactly "a read clears the output".
+- `iter_mut().zip(PERIODS.iter().copied())` pairs each timer with its period. An index loop would trip clippy's `needless_range_loop`.
+- Range patterns over constants cover all of $F0-$FF; the `_` arm still means ARAM.
+
+ASSUMPTIONs added in A2d (each marked in code):
+1. TEST and CONTROL power on at $0A and $B0 (reference). TEST has no effect yet.
+2. CONTROL bit 7 is stored and read back. The IPL mapping at $FFC0 waits for A3.
+3. Writes to $F0-$FF do not reach the ARAM underneath them.
+4. Reads of write-only ports ($F0, $F1, $FA-$FC) return the last value written.
+5. Writes to $FD-$FF are ignored.
+6. Timer periods are 128 SPC cycles (T0, T1) and 16 (T2), from the 8 kHz and 64 kHz rates at 1.024 MHz. The phase counts from SPC cycle 0.
+7. A timer change made by an instruction takes effect when that instruction ends. A read inside an instruction sees the count from the previous boundary.
+8. Enabling a timer restarts its stage count. Disabling it also clears its output.
+9. A divider change takes effect at the next tick; the stage count is not reset.
+10. Dummy reads: every listed store in `spc700.rs` reads its destination first, except MOV dp,dp (FA) and MOV (X)+,A (AF). MOVW (DA) reads only its low byte. The reference says "most" stores read first; the full list is an ASSUMPTION.
+11. CONTROL bits 4 and 5 clear the CPU-to-SPC latches on each write with the bit set. They do not affect the timers or the output ports.
+
+Known gaps after A2d:
+- The OR rule for $F4-$F7 when the SPC writes during a CPU read is not modelled.
+- TEST wait states are ignored. The reference says software should never change TEST.
+- Timers advance once per instruction, not once per cycle. An instruction that reads a timer output sees the count from the previous boundary.
+- A catch-up loops once per timer tick. For T2 that is about 1,064 iterations per frame. Fine now; watch it if a very long idle is ever run at once.

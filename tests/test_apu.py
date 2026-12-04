@@ -113,3 +113,14 @@ def test_sleep_halts_the_spc_and_survives_a_save():
     restored.read(0x2140)
     assert restored.apu_spc_fault() is None
     assert restored.read(0x2140) == 0, "the halt must survive a save and load"
+
+
+def test_timer_two_ticks_every_sixteen_spc_cycles():
+    m = sdnes.Machine(make_rom())
+    m.apu_spc_write(0xF1, 0x04)   # enable timer 2
+    m.apu_spc_write(0xFC, 0x01)   # divide by 1
+    m.idle(FRAME_CLOCKS)
+    m.read(0x2140)                # a CPU port access catches the SPC up
+    cycles = m.apu_spc_cycles()
+    # Timers start at SPC cycle 0, so the ticks are cycles // 16; the output keeps four bits.
+    assert m.apu_spc_read(0xFF) == (cycles // 16) & 0x0F
