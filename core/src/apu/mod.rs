@@ -10,6 +10,7 @@
 //! scanline start.
 
 pub mod clock;
+pub mod spc700;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use clock::SpcClock;

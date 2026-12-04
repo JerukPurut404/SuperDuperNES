@@ -578,3 +578,27 @@ ASSUMPTIONS (A1):
 - $FFC0-$FFFF is RAM until the IPL is mapped (A3).
 - Port writes take effect immediately.
 - SPC clock catches up at CPU port access and at each scanline start.
+
+## Milestone A2a: SPC700 registers, addressing, loads/stores, stack, PSW ops
+
+Rust concepts:
+- Trait object `&mut dyn SpcBus`: the core owns no memory, so memory is passed to each call. A trait object runs the same code against the real APU and a test RAM without generics.
+- Reborrowing: passing `bus` (already a `&mut`) into another call borrows it for that call only, so the caller can still use `bus` afterwards.
+- `u16::from_le_bytes` and `to_le_bytes`: the SPC700 stores words low byte first, and these make that explicit. `let [lo, hi] = value.to_le_bytes();` destructures the array.
+- `wrapping_add`: direct-page arithmetic wraps at 8 bits, absolute indexing at 16. Each addressing helper picks the width its mode needs.
+- `match` as an expression: each arm returns its cycle count. The fallback arm uses `return Err(...)` to leave the function early.
+- `#[derive(Default)]` instead of `new()`: all-zero registers are a valid power-on state, and clippy's `new_without_default` lint is avoided.
+
+Sourced from the SPC700 reference (not assumptions): every opcode byte, cycle count, and PSW bit in this slice; the $F0–$FF map; the reset vector at $FFFE.
+
+ASSUMPTIONS:
+1. A direct-page pointer's high byte wraps inside the page (`dp_word`).
+2. `reset` zeroes all registers, then loads PC from $FFFE/$FFFF. The reference gives no power-on register values.
+3. The reset cycle cost is not modelled; the reference lists it as "?".
+
+Known gaps, logged for later slices:
+- Stores do not perform the dummy read the reference describes. It matters only for read-clear ports $FD–$FF. Deferred to A2d.
+- $F1 (CONTROL) is not implemented: no latch clears and no IPL mapping. Deferred to A2d and A3.
+- $F0 (TEST) and $F1 power on at zero; they should be $0A and $B0. Deferred to A2d.
+- $FA–$FC and $FD–$FF are stored raw. Deferred to A2d.
+- DSP writes to $80–$FF should be ignored as read-only mirrors; A1 writes to `addr & 0x7F`. Deferred to A4.
