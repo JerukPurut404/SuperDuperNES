@@ -1,19 +1,24 @@
-//! The audio processing unit: the SPC700 side of the four CPU ports, 64 KB of
-//! audio RAM, the $F0-$FF I/O page, and the S-DSP register file.
+//! The audio processing unit: the SPC700 with its 64 KB of audio RAM, the four
+//! CPU ports, the $F0-$FF I/O page, and the S-DSP register file.
 //!
-//! A1 scope: no SPC700 instructions run yet. Tests reach the SPC700 side
-//! through `spc_read` and `spc_write`. The IPL boot ROM is not mapped, so
-//! $FFC0-$FFFF is ordinary RAM until A3.
+//! Timing: the SPC700 runs whole instructions. `catch_up` runs them until the
+//! SPC has reached the master-clock time it is owed. The last instruction can
+//! run past that time by up to MAX_INSTRUCTION_CYCLES - 1 cycles. The extra
+//! cycles are kept, so the next catch-up runs that much less.
 //!
-//! Timing: before the CPU touches a port, the SPC clock is brought up to the
-//! current master time (`catch_up`). The frame code also calls it at each
-//! scanline start.
+//! Faults: an opcode the SPC700 does not implement halts it. The fault is
+//! recorded and stays until the APU is rebuilt by `load_rom`. Time keeps
+//! passing while the SPC700 is halted.
+//!
+//! ASSUMPTION: until A3 maps the IPL boot ROM, the reset vector at $FFFE reads
+//! zeroed ARAM. The SPC700 therefore starts at $0000 and runs NOPs.
 
 pub mod clock;
 pub mod spc700;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use clock::SpcClock;
+use spc700::{Spc700, SpcBus, Unimplemented};
 
 /// CPU-side port addresses.
 pub const APU_FIRST: u16 = 0x2140;
@@ -21,6 +26,9 @@ pub const APU_LAST: u16 = 0x2143;
 
 pub const ARAM_SIZE: usize = 0x1_0000;
 const DSP_REGS: usize = 128;
+
+/// The longest SPC700 instruction in the reference tables is DIV, at 12 cycles.
+pub const MAX_INSTRUCTION_CYCLES: u64 = 12;
 
 /// SPC700-side addresses.
 const IO_FIRST: u16 = 0x00F0;
@@ -33,6 +41,11 @@ const SPC_PORT_LAST: u16 = 0x00F7;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Apu {
     clock: SpcClock,
+    /// SPC cycles advanced so far: executed instructions plus halted time.
+    ran: u64,
+    cpu: Spc700,
+    /// Set when the SPC700 meets an opcode it does not implement.
+    fault: Option<Unimplemented>,
     aram: Vec<u8>,
     /// Written by the CPU at $2140-$2143; read by the SPC700 at $F4-$F7.
     cpu_to_spc: [u8; 4],
@@ -56,8 +69,11 @@ impl Apu {
     /// Power-on state with the clock starting at master time `master`.
     /// Used after a ROM load, so the APU does not run for time before the load.
     pub fn starting_at(master: u64) -> Self {
-        Self {
+        let mut apu = Self {
             clock: SpcClock::starting_at(master),
+            ran: 0,
+            cpu: Spc700::default(),
+            fault: None,
             // Allocated once. The hot path never allocates.
             aram: vec![0; ARAM_SIZE],
             // ASSUMPTION: every port and register powers on as zero.
@@ -66,27 +82,62 @@ impl Apu {
             io_page: [0; 16],
             dsp_addr: 0,
             dsp_regs: [0; DSP_REGS],
-        }
+        };
+        // The reset vector is read through the bus, which is `apu` itself. So
+        // reset a separate CPU, then move it in.
+        let mut cpu = Spc700::default();
+        cpu.reset(&mut apu);
+        apu.cpu = cpu;
+        apu
     }
 
-    /// Brings the SPC clock up to master time `master`.
+    /// Brings the SPC700 up to master time `master`, running whole
+    /// instructions. Earlier times do nothing.
     pub fn catch_up(&mut self, master: u64) {
         self.clock.advance_to(master);
+        let owed = self.clock.cycles();
+        if self.fault.is_some() {
+            // Halted: time still passes, but no instruction runs.
+            self.ran = self.ran.max(owed);
+            return;
+        }
+        // Rust does not allow `self.cpu` and `self` to be borrowed mutably at
+        // the same time, so the CPU is moved out while it runs.
+        let mut cpu = std::mem::take(&mut self.cpu);
+        while self.ran < owed {
+            match cpu.step(self) {
+                Ok(cycles) => self.ran += u64::from(cycles),
+                Err(fault) => {
+                    self.fault = Some(fault);
+                    self.ran = self.ran.max(owed);
+                    break;
+                }
+            }
+        }
+        self.cpu = cpu;
     }
 
-    /// Whole SPC cycles run so far.
+    /// SPC700 cycles advanced so far: whole instructions run, plus time spent
+    /// halted. After a catch-up it is at least the owed time, and less than
+    /// MAX_INSTRUCTION_CYCLES past it.
     pub fn spc_cycles(&self) -> u64 {
-        self.clock.cycles()
+        self.ran
+    }
+
+    /// The fault that halted the SPC700, if any.
+    pub fn spc_fault(&self) -> Option<Unimplemented> {
+        self.fault
     }
 
     /// CPU read of port `index` (0 to 3, the offset from $2140).
-    /// Catches the SPC clock up to `now` first.
+    /// Catches the SPC700 up to `now` first.
     pub fn cpu_read(&mut self, index: usize, now: u64) -> u8 {
         self.catch_up(now);
         self.spc_to_cpu[index]
     }
 
-    /// CPU write of port `index` (0 to 3). Catches the SPC clock up to `now` first.
+    /// CPU write of port `index` (0 to 3). Catches the SPC700 up to `now` first,
+    /// so the SPC sees the value only from this moment on.
     pub fn cpu_write(&mut self, index: usize, value: u8, now: u64) {
         self.catch_up(now);
         self.cpu_to_spc[index] = value;
@@ -98,7 +149,7 @@ impl Apu {
         self.spc_to_cpu[index]
     }
 
-    /// SPC700-side read. Used by tests until the SPC700 exists.
+    /// SPC700-side read of ARAM or the $F0-$FF page.
     pub fn spc_read(&self, addr: u16) -> u8 {
         match addr {
             SPC_PORT_FIRST..=SPC_PORT_LAST => self.cpu_to_spc[usize::from(addr - SPC_PORT_FIRST)],
@@ -109,7 +160,7 @@ impl Apu {
         }
     }
 
-    /// SPC700-side write. Used by tests until the SPC700 exists.
+    /// SPC700-side write of ARAM or the $F0-$FF page.
     pub fn spc_write(&mut self, addr: u16, value: u8) {
         match addr {
             SPC_PORT_FIRST..=SPC_PORT_LAST => {
@@ -135,6 +186,17 @@ impl Apu {
         out.put_u64(self.clock.synced_to());
         out.put_u64(self.clock.remainder());
         out.put_u64(self.clock.cycles());
+        out.put_u64(self.ran);
+        out.put_u8(self.cpu.a);
+        out.put_u8(self.cpu.x);
+        out.put_u8(self.cpu.y);
+        out.put_u8(self.cpu.sp);
+        out.put_u16(self.cpu.pc);
+        out.put_u8(self.cpu.psw);
+        out.put_bool(self.fault.is_some());
+        let (opcode, address) = self.fault.map_or((0, 0), |f| (f.opcode, f.address));
+        out.put_u8(opcode);
+        out.put_u16(address);
         out.put_bytes(&self.cpu_to_spc);
         out.put_bytes(&self.spc_to_cpu);
         out.put_bytes(&self.io_page);
@@ -148,6 +210,25 @@ impl Apu {
         let remainder = input.get_u64()?;
         let cycles = input.get_u64()?;
         let clock = SpcClock::restore(synced_to, remainder, cycles).ok_or(StateError::BadValue)?;
+        let ran = input.get_u64()?;
+        let a = input.get_u8()?;
+        let x = input.get_u8()?;
+        let y = input.get_u8()?;
+        let sp = input.get_u8()?;
+        let pc = input.get_u16()?;
+        let psw = input.get_u8()?;
+        let cpu = Spc700 {
+            a,
+            x,
+            y,
+            sp,
+            pc,
+            psw,
+        };
+        let faulted = input.get_bool()?;
+        let opcode = input.get_u8()?;
+        let address = input.get_u16()?;
+        let fault = faulted.then_some(Unimplemented { opcode, address });
 
         let mut cpu_to_spc = [0u8; 4];
         cpu_to_spc.copy_from_slice(&input.get_bytes(4)?);
@@ -162,6 +243,9 @@ impl Apu {
 
         Ok(Self {
             clock,
+            ran,
+            cpu,
+            fault,
             aram,
             cpu_to_spc,
             spc_to_cpu,
@@ -169,6 +253,16 @@ impl Apu {
             dsp_addr,
             dsp_regs,
         })
+    }
+}
+
+impl SpcBus for Apu {
+    fn read(&mut self, addr: u16) -> u8 {
+        self.spc_read(addr)
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        self.spc_write(addr, value);
     }
 }
 
@@ -259,19 +353,26 @@ mod tests {
         m.idle(100_000);
         assert_eq!(m.bus.apu.spc_cycles(), 0);
         let _ = m.bus.read(0x00_2140);
-        assert_eq!(
-            m.bus.apu.spc_cycles(),
-            m.clock() * SPC_NUMERATOR / MASTER_DENOMINATOR
+        let owed = m.clock() * SPC_NUMERATOR / MASTER_DENOMINATOR;
+        let ran = m.bus.apu.spc_cycles();
+        assert!(
+            (owed..owed + MAX_INSTRUCTION_CYCLES).contains(&ran),
+            "ran {ran}, owed {owed}"
         );
     }
 
     #[test]
-    fn one_frame_runs_17038_spc_cycles() {
+    fn one_frame_runs_about_17038_spc_cycles() {
         let mut m = Machine::new();
         m.start_video();
         let frame = u64::from(LINES_PER_FRAME) * LINE_CLOCKS;
         m.idle(frame + 1);
-        assert_eq!(m.bus.apu.spc_cycles(), 17_038);
+        let owed = 17_038;
+        let ran = m.bus.apu.spc_cycles();
+        assert!(
+            (owed..owed + MAX_INSTRUCTION_CYCLES).contains(&ran),
+            "ran {ran}, owed {owed}"
+        );
     }
 
     #[test]
@@ -290,5 +391,68 @@ mod tests {
         assert_eq!(b.bus.apu.spc_read(0x0300), 0x55);
         assert_eq!(b.bus.apu.spc_cycles(), a.bus.apu.spc_cycles());
         assert_eq!(b.save_state(), blob);
+    }
+
+    #[test]
+    fn spc_starts_at_0000_and_runs_whole_instructions() {
+        let mut apu = Apu::new();
+        // 1000 master clocks is 47.7 SPC cycles. NOPs take 2 cycles each, so
+        // the SPC stops at 48 after 24 NOPs, and PC is $0018.
+        apu.catch_up(1000);
+        assert_eq!(apu.spc_cycles(), 48);
+        assert_eq!(apu.cpu.pc, 0x0018);
+        assert_eq!(apu.spc_fault(), None);
+    }
+
+    #[test]
+    fn an_instruction_can_overshoot_and_the_overshoot_is_kept() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x0000, 0x9E); // DIV YA,X: 12 cycles
+        apu.cpu.x = 1; // YA = 0, so the quotient is 0 and nothing else changes
+        apu.catch_up(21); // owed 1 SPC cycle: DIV runs in full
+        assert_eq!(apu.spc_cycles(), 12);
+        apu.catch_up(252); // owed 12: the overshoot already covers it
+        assert_eq!(apu.spc_cycles(), 12);
+        apu.catch_up(273); // owed 13: one NOP (2 cycles) runs
+        assert_eq!(apu.spc_cycles(), 14);
+    }
+
+    #[test]
+    fn unimplemented_opcode_halts_the_spc_and_time_keeps_passing() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x0000, 0x0F); // BRK: not implemented until A2c
+        apu.catch_up(1000);
+        assert_eq!(
+            apu.spc_fault(),
+            Some(Unimplemented {
+                opcode: 0x0F,
+                address: 0x0000
+            })
+        );
+        assert_eq!(apu.cpu.pc, 0x0000);
+        assert_eq!(apu.spc_cycles(), 47);
+        apu.catch_up(5000); // owed 238: time passes, nothing runs
+        assert_eq!(apu.spc_cycles(), 238);
+        assert_eq!(apu.cpu.pc, 0x0000);
+    }
+
+    #[test]
+    fn spc_registers_and_fault_survive_a_save_state() {
+        let mut apu = Apu::new();
+        apu.spc_write(0x0000, 0x0F);
+        apu.catch_up(1000);
+        apu.cpu.a = 0x5A;
+        let mut out = StateWriter::new();
+        apu.save(&mut out);
+        let mut input = StateReader::new(out.into_bytes());
+        let restored = Apu::parse(&mut input).expect("parse should succeed");
+        assert_eq!(restored, apu);
+        assert_eq!(
+            restored.spc_fault(),
+            Some(Unimplemented {
+                opcode: 0x0F,
+                address: 0x0000
+            })
+        );
     }
 }

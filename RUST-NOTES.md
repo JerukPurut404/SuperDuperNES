@@ -602,3 +602,40 @@ Known gaps, logged for later slices:
 - $F0 (TEST) and $F1 power on at zero; they should be $0A and $B0. Deferred to A2d.
 - $FA–$FC and $FD–$FF are stored raw. Deferred to A2d.
 - DSP writes to $80–$FF should be ignored as read-only mirrors; A1 writes to `addr & 0x7F`. Deferred to A4.
+## Milestone A2b: SPC700 ALU, shifts, 16-bit ops, MUL/DIV, BCD adjust, TSET1/TCLR1, and the Apu wiring
+
+Rust concepts:
+- Child modules and privacy. `spc700/alu.rs` is a child of `spc700`, so it can call the parent's private helpers. `pub(super)` on `alu_family` keeps it visible to `spc700` only.
+- Enums as dispatch. `Op` and `Unary` replace repeated match arms. `from_base` returns `Option`, and `?` turns "not my opcode" into an early `None`.
+- Two-phase borrows. `self.alu(Op::Cmp, self.x, v)` reads `self.x` before the mutable call starts.
+- `std::mem::take`. Moves the CPU out of `Apu` so it can run with `Apu` as its bus. Rust forbids borrowing `self.cpu` and `self` mutably at once, and this is the standard way around it.
+- Trait objects. `&mut dyn SpcBus` lets the CPU run against `Apu` without naming it, and lets tests use a flat RAM instead.
+- `overflowing_add` and `overflowing_sub` return the wrapped value and the carry or borrow, so 16-bit flags need no wider type.
+- `u8::from(bool)` turns a flag into 0 or 1 for carry arithmetic. `bool::then_some` makes an optional value from a condition.
+- `rotate_left(4)` on a `u8` swaps the nibbles, which is XCN.
+- Range checks. `(a..b).contains(&x)` replaces `x >= a && x < b`, because clippy's `manual_range_contains` rejects the two-comparison form under `-D warnings`.
+
+Design:
+- `catch_up` runs whole instructions until the SPC reaches the time it is owed. The last instruction can overshoot by up to 11 cycles. The overshoot is kept, so the next catch-up runs less.
+- An unimplemented opcode halts the SPC700. The fault is recorded and exposed through `apu_spc_fault()`. Time keeps passing while halted, and no instruction runs.
+- `spc_cycles()` counts advanced cycles, including halted time. It replaces the earlier meaning, which was the owed time.
+- The SPC700 starts at $0000 and runs NOPs until A3 maps the boot routine.
+- The APU chunk now holds the SPC registers, `ran`, and the fault. `STATE_VERSION` is 13.
+
+ASSUMPTIONS (listed here and marked in code):
+1. DAA uses the standard BCD adjust steps. The reference gives the flag effects only.
+2. DAS uses the standard BCD adjust steps. H = 1 means no borrow, as for SBC.
+3. DIV: H = (Y & 15) >= (X & 15). Not in the reference.
+4. DIV with X <= Y < 2X: the quotient is truncated to 8 bits. Not in the reference.
+5. DIV with Y >= 2X: the overflow formula (`255 - t / (256 - X)`, `X + t % (256 - X)` with `t = YA - 512X`) comes from memory of a public description.
+6. DIV: V = (Y >= X). Not in the reference.
+7. SUBW: H = no borrow out of bit 11, mirroring ADDW's rule from the reference.
+8. The reset vector at $FFFE reads zeroed ARAM until A3, so the SPC700 starts at $0000.
+9. The overshoot bound of 11 cycles relies on DIV at 12 being the longest opcode in the reference tables.
+10. ADC, SBC, ADDW, and SUBW set V with the standard two's-complement rule. This is derived, not taken from the reference.
+
+Known gaps (for later slices):
+- A2c: SLEEP and STOP, all 1-bit operations, branches, CBNE and DBNZ, JMP, CALL, PCALL, TCALL, RET, RETI, BRK.
+- A2d: $F0 and $F1 behaviour, timers, $F4–$F7 read-clear, dummy reads on stores, $F8–$FF raw storage.
+- The FlatRam test helper is duplicated in `spc700.rs` and `alu.rs`. Merge later.
+- The DIV, DAA, and DAS tests check the assumed behaviour above. They guard against regressions, not against a mismatch with hardware.
