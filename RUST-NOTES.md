@@ -445,3 +445,86 @@ returns the picture as bytes. Other modes draw the backdrop only.
 
 - Rust: 243 passed (242 plus `visible_lines_draw_and_vblank_opens_video_writes`).
 - Pytest: 66 passed (61 plus 5 in `tests/test_render.py`).
+
+
+## Milestone 6b: HDMA
+
+HDMA reads a table in memory and moves a few bytes on each visible line. Line 0
+is set up at its scanline start. Lines 1 to 223 are set up at the H-blank of the
+line before. The table pointers restart at each frame's line 0, and a zero
+header ends a channel for the rest of the frame.
+
+### Concepts
+
+- **Pure decisions, impure driver.** `hdma_line` and `start_block` take numbers
+  and return enums. They have no bus and no clock, so dma.rs tests them without
+  a machine. hdma.rs does the bus work and charges the clock.
+- **`?` on `Option`.** `start_block(header)?` returns `None` from the function
+  when the header is zero. This is the same as an early `return None`, shorter.
+- **`bool::then`.** `(cond).then(|| value)` gives `Some(value)` when the
+  condition holds. The closure runs only then, so `header - 1` is never computed
+  for a zero header.
+- **Copy out, change, write back.** `Channel` derives `Copy`. hdma.rs copies it
+  out of `self.bus.dma`, edits the copy, and writes it back. A `&mut` into
+  `self.bus` would conflict with the `&mut self` calls made while editing.
+- **Typed shifts.** `1u8 << index` fixes the type. `1 << index` takes its type
+  from context, which is harder to read.
+- **Precedence.** In Rust, `&` binds tighter than `==`, so `a & b == 0` means
+  `(a & b) == 0`. This differs from C. Parentheses make it obvious either way.
+- **Nested event loops are dangerous.** `idle` saves its target at the start and
+  writes it back at the end. A handler that calls `idle` inside another `idle`
+  erases its own time, and it can fire events out of order. The fix: a handler
+  calls `charge` (move the clock, fire nothing), and `idle` keeps the larger of
+  the clock and its target.
+- **`max` instead of assignment.** `self.bus.clock = self.bus.clock.max(target)`
+  keeps time that a handler added. A plain assignment would overwrite it.
+
+### Lessons
+
+- The first plan used a `hdma_done` mask, which would have let a channel
+  enabled mid-frame run with stale table state. One `hdma_running` mask set at
+  line 0 fixes it.
+- My first claim that re-entrancy was safe was wrong. The H-blank cost can be
+  up to 512 clocks, but only 268 clocks separate dot 274 from the next line.
+  A nested scanline start could draw a half-updated frame.
+- A test can miss a timing bug when its cost is below the window that exposes
+  it. The regression test above uses a cost that crosses the boundary.
+- A test that checks only data written to WRAM does not catch clock errors.
+  Check the clock as well when timing matters.
+
+### ASSUMPTION list (6b)
+
+1. `HDMA_CHANNEL_CLOCKS = 8` per running channel per line. Check against the
+   register sheet's HDMA timing section.
+2. Each HDMA byte (header, pointer, or data) costs `BYTE_CLOCKS` (8).
+3. HDMA is always A-bus to B-bus. The direction bit is ignored.
+4. Line 0 transfers at its scanline start. Lines 1 to 223 transfer at the
+   H-blank of the line before. Hardware may run line 0's setup in the previous
+   frame.
+5. Init at line 0 copies `A1Tx` into the table pointer. The pointer wraps at 16
+   bits inside `A1Bx`.
+6. Direct mode: data bytes follow the header. A repeat block reads new data on
+   every line, so the table pointer advances once per line.
+7. Indirect mode: the header is followed by a 16-bit pointer in `DASx`, in bank
+   `DASBx`. The pointer is read once per block. Data is read through it and the
+   pointer advances per byte.
+8. Header bits 6 to 0 are the line count. Bit 7 is repeat. A zero count ends the
+   channel for the frame, and the terminator byte is read from the table.
+9. A channel disabled and re-enabled mid-frame resumes where it stopped. A
+   channel enabled mid-frame waits for the next frame's line 0.
+10. HDMA runs on lines 0 to 223 only. It does not run during V-blank.
+11. HDMA runs regardless of forced blank.
+12. HDMA cost is charged without firing events. Events due during a burst fire
+   right after it, up to about 512 clocks late in the worst case (8 channels,
+   indirect mode, 4 bytes per channel). Real hardware halts the CPU during HDMA
+   and delays interrupt handling in the same way, but the exact delay is
+   unverified.
+13. HDMA is not interrupted by general DMA, and general DMA does not run inside
+   HDMA. HDMA can only write B-bus $2100-$21FF, which cannot reach `$420B`, so
+   nothing can start a DMA from inside an HDMA event.
+14. HDMA writes to VRAM and OAM follow the same write gate as CPU writes.
+
+### Results
+
+- Rust: 252 passed (251 plus `hdma_time_is_not_lost_when_it_outruns_an_enclosing_idle`).
+- Pytest: 68 passed, unchanged.

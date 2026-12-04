@@ -1,8 +1,9 @@
-//! General-purpose DMA: channel registers, the enable registers, and
-//! byte-by-byte planning.
+//! General-purpose DMA and HDMA: channel registers, the enable registers,
+//! byte-by-byte planning, and the per-line rules for HDMA tables.
 //!
 //! This module never touches the bus or the clock. The machine runs the
-//! transfer (cpu/access.rs), so scheduler events fire between bytes.
+//! transfers (cpu/access.rs for general DMA, hdma.rs for HDMA), so scheduler
+//! events fire between bytes.
 //!
 //! ASSUMPTION (whole file): the mode table, the zero-count rule, the 8-bit
 //! B-bus adder, the clock costs, and the readability of $43x0-$43xB and
@@ -16,7 +17,8 @@ pub const DMA_FIRST: u16 = 0x4300;
 pub const DMA_LAST: u16 = 0x437F;
 /// Write-only. Bits 0-7 start general-purpose DMA on the matching channel.
 pub const MDMAEN: u16 = 0x420B;
-/// Write-only. Stored for HDMA, which is not implemented yet.
+/// Write-only. Bit n enables HDMA on channel n. HDMA runs from the scanline
+/// events (hdma.rs).
 pub const HDMAEN: u16 = 0x420C;
 pub const CHANNELS: usize = 8;
 
@@ -26,9 +28,16 @@ pub const BYTE_CLOCKS: u64 = 8;
 pub const CHANNEL_SETUP_CLOCKS: u64 = 8;
 
 const CONTROL_DIRECTION_B_TO_A: u8 = 0x80;
+/// DMAPx bit 6: HDMA indirect mode. From the register sheet.
+const CONTROL_INDIRECT: u8 = 0x40;
 const CONTROL_DECREMENT: u8 = 0x10;
 const CONTROL_FIXED: u8 = 0x08;
 const CONTROL_MODE: u8 = 0x07;
+
+/// HDMA line counter: bits 6-0 hold the lines left in the block.
+const HDMA_COUNT: u8 = 0x7F;
+/// HDMA line counter: bit 7 set means the block repeats its data every line.
+const HDMA_REPEAT: u8 = 0x80;
 
 /// B-bus offsets from BBADx for each transfer mode, repeated per byte.
 /// ASSUMPTION: standard table; see the file note.
@@ -46,22 +55,27 @@ const PATTERNS: [&[u8]; 8] = [
 /// One channel's registers, $43x0 through $43xF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Channel {
-    pub control: u8,       // $43x0 DMAPx
-    pub b_addr: u8,        // $43x1 BBADx: low byte of $21xx
-    pub a_addr: u16,       // $43x2/$43x3 A1Tx: offset within the A-bus bank
-    pub a_bank: u8,        // $43x4 A1Bx
-    pub count: u16,        // $43x5/$43x6 DASx: 0 means 65536 bytes (ASSUMPTION)
-    pub indirect_bank: u8, // $43x7 DASBx (HDMA only)
-    pub table_addr: u16,   // $43x8/$43x9 A2Ax (HDMA only)
-    pub line_counter: u8,  // $43xA NTRLx (HDMA only)
+    pub control: u8, // $43x0 DMAPx
+    pub b_addr: u8,  // $43x1 BBADx: low byte of $21xx
+    pub a_addr: u16, // $43x2/$43x3 A1Tx: source offset; HDMA table start
+    pub a_bank: u8,  // $43x4 A1Bx: source bank; HDMA table bank
+    pub count: u16,  // $43x5/$43x6 DASx: GP-DMA size (0 means 65536, ASSUMPTION);
+    // HDMA indirect data address
+    pub indirect_bank: u8, // $43x7 DASBx: HDMA indirect data bank
+    pub table_addr: u16,   // $43x8/$43x9 A2Ax: HDMA table pointer within A1Bx
+    pub line_counter: u8,  // $43xA NTRLx: HDMA lines left in the current block
     pub unused: u8,        // $43xB, mirrored at $43xF
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Dma {
     pub channels: [Channel; CHANNELS],
-    /// $420C as last written. Stored only; no HDMA runs yet.
+    /// $420C as last written.
     pub hdmaen: u8,
+    /// Channels whose HDMA table is still running this frame. Set from `hdmaen`
+    /// at line 0 and cleared when a table ends. ASSUMPTION: a channel that is
+    /// disabled and then re-enabled mid-frame resumes where it stopped.
+    pub hdma_running: u8,
 }
 
 /// Split a $43xx address into (channel index, register number 0-15).
@@ -73,9 +87,49 @@ fn decode(addr: u16) -> Option<(usize, u8)> {
     Some(((offset >> 4) as usize, (offset & 0x0F) as u8))
 }
 
-/// Channel indexes enabled in an MDMAEN mask, lowest first.
+/// Channel indexes enabled in an MDMAEN or HDMAEN mask, lowest first.
 pub fn channels_in(mask: u8) -> impl Iterator<Item = usize> {
     (0..CHANNELS).filter(move |&i| mask & (1 << i) != 0)
+}
+
+/// What an HDMA channel does on one line, decided from its line counter alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdmaLine {
+    /// Inside a block. `counter` is the value to store. `transfer` says
+    /// whether this line moves data.
+    Mid { counter: u8, transfer: bool },
+    /// The block has ended. Read a header byte from the table, then call
+    /// `start_block` with it.
+    NeedsHeader,
+}
+
+/// Decides one line of an HDMA channel from its line counter.
+pub fn hdma_line(counter: u8) -> HdmaLine {
+    if counter & HDMA_COUNT == 0 {
+        return HdmaLine::NeedsHeader;
+    }
+    HdmaLine::Mid {
+        // The count is nonzero, so subtracting one never borrows into bit 7.
+        counter: counter - 1,
+        transfer: counter & HDMA_REPEAT != 0,
+    }
+}
+
+/// Starts a block from its header byte. Returns the counter for the block's
+/// first line. The caller transfers on that line. None means a zero count,
+/// which ends the channel for this frame.
+pub fn start_block(header: u8) -> Option<u8> {
+    (header & HDMA_COUNT != 0).then(|| header - 1)
+}
+
+/// B-bus offsets written per line by HDMA mode `control & 7`.
+pub fn hdma_offsets(control: u8) -> &'static [u8] {
+    PATTERNS[usize::from(control & CONTROL_MODE)]
+}
+
+/// True when HDMA reads its data through a pointer (indirect mode).
+pub fn hdma_is_indirect(control: u8) -> bool {
+    control & CONTROL_INDIRECT != 0
 }
 
 impl Dma {
@@ -128,6 +182,7 @@ impl Dma {
 
     pub fn save(&self, w: &mut StateWriter) {
         w.put_u8(self.hdmaen);
+        w.put_u8(self.hdma_running);
         for ch in &self.channels {
             w.put_u8(ch.control);
             w.put_u8(ch.b_addr);
@@ -144,6 +199,7 @@ impl Dma {
     pub fn parse(r: &mut StateReader) -> Result<Self, StateError> {
         let mut dma = Self {
             hdmaen: r.get_u8()?,
+            hdma_running: r.get_u8()?,
             ..Self::default()
         };
         for ch in &mut dma.channels {
@@ -383,6 +439,54 @@ mod tests {
     }
 
     #[test]
+    fn non_repeat_block_transfers_on_its_first_line_only() {
+        // The caller transfers on the header line. These steps cover the rest.
+        assert_eq!(start_block(0x03), Some(0x02));
+        assert_eq!(
+            hdma_line(0x02),
+            HdmaLine::Mid {
+                counter: 0x01,
+                transfer: false
+            }
+        );
+        assert_eq!(
+            hdma_line(0x01),
+            HdmaLine::Mid {
+                counter: 0x00,
+                transfer: false
+            }
+        );
+        assert_eq!(hdma_line(0x00), HdmaLine::NeedsHeader);
+    }
+
+    #[test]
+    fn repeat_block_transfers_on_every_line() {
+        assert_eq!(start_block(0x82), Some(0x81));
+        assert_eq!(
+            hdma_line(0x81),
+            HdmaLine::Mid {
+                counter: 0x80,
+                transfer: true
+            }
+        );
+        assert_eq!(hdma_line(0x80), HdmaLine::NeedsHeader);
+    }
+
+    #[test]
+    fn zero_count_ends_the_table_even_with_the_repeat_bit() {
+        assert_eq!(start_block(0x00), None);
+        assert_eq!(start_block(0x80), None);
+    }
+
+    #[test]
+    fn indirect_bit_and_mode_pick_the_offsets() {
+        assert!(hdma_is_indirect(0x40));
+        assert!(!hdma_is_indirect(0x05));
+        assert_eq!(hdma_offsets(0x02), &[0u8, 0][..]);
+        assert_eq!(hdma_offsets(0x44), &[0u8, 1, 2, 3][..]);
+    }
+
+    #[test]
     fn dma_state_round_trips() {
         let mut dma = Dma::default();
         dma.write(0x4300, 0x41);
@@ -390,6 +494,7 @@ mod tests {
         dma.write(0x4303, 0x12);
         dma.write(0x4375, 0x99);
         dma.hdmaen = 0x05;
+        dma.hdma_running = 0x03;
         let mut w = StateWriter::new();
         dma.save(&mut w);
         let mut r = StateReader::new(w.into_bytes());

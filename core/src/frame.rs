@@ -60,16 +60,21 @@ impl Machine {
         if line == 0 {
             self.bus.sysregs.on_vblank_end();
             self.bus.ppu.set_in_vblank(false);
+            // A new frame restarts every enabled HDMA table.
+            self.hdma_init();
         }
         if line == VBLANK_LINE {
             self.scheduler.schedule(at, EventKind::Vblank);
             self.bus.ppu.set_in_vblank(true);
         }
 
-        // Draw the line from the state at this moment. Rows past the visible
-        // picture are skipped.
+        // Draw the line from the state at this moment. Line 0 needs its HDMA
+        // transfers first. Other lines got theirs at the previous H-blank.
         let row = usize::from(line);
         if row < FB_HEIGHT {
+            if row == 0 {
+                self.run_hdma_line();
+            }
             self.bus.ppu.render_line(row);
         }
 
@@ -90,11 +95,16 @@ impl Machine {
     }
 
     pub(crate) fn on_hblank(&mut self, at: u64) {
+        let line = line_of(at);
         let dot = dot_of(at);
         if dot == HBLANK_DOT {
             self.bus.sysregs.on_hblank_start();
+            // This H-blank prepares the next line's HDMA, if that line is drawn.
+            if usize::from(line) + 1 < FB_HEIGHT {
+                self.run_hdma_line();
+            }
         }
-        self.check_timer(line_of(at), dot);
+        self.check_timer(line, dot);
     }
 
     pub(crate) fn on_vblank(&mut self) {

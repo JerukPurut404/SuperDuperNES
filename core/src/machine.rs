@@ -85,7 +85,9 @@ impl Machine {
                 fired.push((at, kind));
             }
         }
-        self.bus.clock = target;
+        // A handler may have charged time past `target` (HDMA does). Keep it.
+        // The clock must never move backwards.
+        self.bus.clock = self.bus.clock.max(target);
         fired
     }
 
