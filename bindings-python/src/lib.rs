@@ -179,7 +179,6 @@ impl PyMachine {
         }
     }
 
-    /// Starts the scanline and frame clock. Call once after load_rom.
     /// VRAM contents, 64 KB. Used by tests and debugging.
     fn vram<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new_bound(py, self.inner.bus.ppu.vram())
@@ -201,8 +200,24 @@ impl PyMachine {
         PyBytes::new_bound(py, self.inner.bus.ppu.framebuffer())
     }
 
+    /// Starts the scanline and frame clock. Call once after load_rom.
     fn start_video(&mut self) {
         self.inner.start_video();
+    }
+
+    /// SPC700-side read of ARAM or the $F0-$FF page. Does not advance the SPC clock.
+    fn apu_spc_read(&self, addr: u16) -> u8 {
+        self.inner.bus.apu.spc_read(addr)
+    }
+
+    /// SPC700-side write of ARAM or the $F0-$FF page. Does not advance the SPC clock.
+    fn apu_spc_write(&mut self, addr: u16, value: u8) {
+        self.inner.bus.apu.spc_write(addr, value);
+    }
+
+    /// SPC700 cycles as of the last catch-up (a CPU port access or a scanline start).
+    fn apu_spc_cycles(&self) -> u64 {
+        self.inner.bus.apu.spc_cycles()
     }
 
     fn set_buttons(&mut self, pad: usize, bits: u16) -> PyResult<()> {
