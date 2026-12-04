@@ -1,12 +1,10 @@
-"""APU tests: port latches, ARAM, DSP ports, the SPC clock, and the SPC700 fault.
+"""APU tests: port latches, ARAM, DSP ports, the SPC clock, and SPC700 halts.
 
-Until A3 maps the boot routine, the SPC700 runs NOPs from $0000. These tests
-drive the SPC side through apu_spc_read and apu_spc_write.
+Until A3 maps the boot routine, the SPC700 runs code placed in ARAM from $0000.
+These tests drive the SPC side through apu_spc_read and apu_spc_write.
 """
 
-
 import sdnes
-
 
 ROM_SIZE = 0x8000
 LINE_CLOCKS = 1364
@@ -14,7 +12,6 @@ FRAME_CLOCKS = 262 * LINE_CLOCKS
 SPC_NUMERATOR = 5632          # ASSUMPTION: from memory, see RUST-NOTES.md
 MASTER_DENOMINATOR = 118_125  # ASSUMPTION: from memory, see RUST-NOTES.md
 MAX_INSTRUCTION_CYCLES = 12   # DIV, the longest opcode in the reference tables
-
 
 
 def make_rom():
@@ -29,19 +26,16 @@ def make_rom():
     return bytes(rom)
 
 
-
 def test_cpu_writes_reach_the_spc_side():
     m = sdnes.Machine(make_rom())
     m.write(0x2140, 0x11)
     assert m.apu_spc_read(0xF4) == 0x11
 
 
-
 def test_spc_writes_reach_the_cpu_side():
     m = sdnes.Machine(make_rom())
     m.apu_spc_write(0xF5, 0x22)
     assert m.read(0x2141) == 0x22
-
 
 
 def test_each_port_keeps_its_own_latch():
@@ -52,7 +46,6 @@ def test_each_port_keeps_its_own_latch():
     for i in range(4):
         assert m.apu_spc_read(0xF4 + i) == 0x10 + i
         assert m.read(0x2140 + i) == 0x20 + i
-
 
 
 def test_aram_and_dsp_ports_store_values():
@@ -74,7 +67,6 @@ def test_aram_and_dsp_ports_store_values():
     assert m.apu_spc_read(0xF3) == 0x55
 
 
-
 def test_spc_clock_follows_the_master_clock():
     m = sdnes.Machine(make_rom())
     m.start_video()
@@ -86,7 +78,6 @@ def test_spc_clock_follows_the_master_clock():
     assert owed <= cycles < owed + MAX_INSTRUCTION_CYCLES
     # One frame is about 17,038 SPC cycles; run_until may overshoot a few clocks.
     assert abs(cycles - 17038) <= 10
-
 
 
 def test_apu_state_survives_a_save_state():
@@ -103,19 +94,22 @@ def test_apu_state_survives_a_save_state():
     assert restored.apu_spc_read(0x0200) == 0xAB
 
 
-
-def test_unimplemented_spc_opcode_halts_the_spc_and_survives_a_save():
+def test_sleep_halts_the_spc_and_survives_a_save():
+    # Program at $0000: SLEEP, then MOV A,#$55 and MOV $F4,A. If the SPC ran
+    # the MOVs, the CPU would read $55 on port $2140. Halted, it reads zero.
     m = sdnes.Machine(make_rom())
-    m.apu_spc_write(0x0000, 0x0F)   # BRK: not implemented until A2c
-    assert m.apu_spc_fault() is None
+    m.apu_spc_write(0x0000, 0xEF)   # SLEEP
+    m.apu_spc_write(0x0001, 0xE8)   # MOV A,#$55
+    m.apu_spc_write(0x0002, 0x55)
+    m.apu_spc_write(0x0003, 0xC4)   # MOV $F4,A
+    m.apu_spc_write(0x0004, 0xF4)
     m.idle(1000)                    # 47 SPC cycles owed
-    m.read(0x2140)                  # a CPU port access runs the SPC up to now
-    assert m.apu_spc_fault() == (0x0F, 0x0000)
-    before = m.apu_spc_cycles()
-    m.start_video()
-    m.run_until(m.clock() + FRAME_CLOCKS)   # must not raise
-    assert m.apu_spc_fault() == (0x0F, 0x0000)
-    assert m.apu_spc_cycles() > before
+    m.read(0x2140)                  # a CPU port access catches the SPC up
+    assert m.apu_spc_fault() is None, "SLEEP is a halt, not a fault"
+    assert m.read(0x2140) == 0
     restored = sdnes.Machine(make_rom())
     restored.load_state(m.save_state())
-    assert restored.apu_spc_fault() == (0x0F, 0x0000)
+    restored.idle(5000)
+    restored.read(0x2140)
+    assert restored.apu_spc_fault() is None
+    assert restored.read(0x2140) == 0, "the halt must survive a save and load"

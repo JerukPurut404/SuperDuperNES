@@ -8,6 +8,7 @@
 //! full cost of each instruction.
 
 mod alu;
+mod control;
 /// The SPC700's view of memory. Later slices add read side effects (timer outputs).
 pub trait SpcBus {
     fn read(&mut self, addr: u16) -> u8;
@@ -22,6 +23,9 @@ pub const FLAG_H: u8 = 0x08;
 pub const FLAG_I: u8 = 0x04;
 pub const FLAG_Z: u8 = 0x02;
 pub const FLAG_C: u8 = 0x01;
+/// Cycles charged per step while halted, and for SLEEP and STOP themselves.
+/// ASSUMPTION: the reference gives no cycle count for these two opcodes.
+pub const HALT_CYCLES: u8 = 2;
 
 /// An opcode this slice does not implement. PC is left at the opcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,8 @@ pub struct Spc700 {
     pub sp: u8,
     pub pc: u16,
     pub psw: u8,
+    /// Set by SLEEP and STOP. Only reset clears it.
+    pub halted: bool,
 }
 
 impl Spc700 {
@@ -183,6 +189,9 @@ impl Spc700 {
     /// Runs one instruction and returns its cycle count.
     /// On an unimplemented opcode, PC is restored to that opcode.
     pub fn step(&mut self, bus: &mut dyn SpcBus) -> Result<u8, Unimplemented> {
+        if self.halted {
+            return Ok(HALT_CYCLES);
+        }
         let address = self.pc;
         let opcode = self.fetch(bus);
         let cycles = match opcode {
@@ -505,7 +514,10 @@ impl Spc700 {
                 3
             }
 
-            _ => match self.alu_family(bus, opcode) {
+            _ => match self
+                .alu_family(bus, opcode)
+                .or_else(|| self.control_family(bus, opcode))
+            {
                 Some(cycles) => cycles,
                 None => {
                     self.pc = address;
@@ -562,34 +574,13 @@ mod tests {
     }
 
     #[test]
-    fn implemented_opcodes_are_exactly_the_ones_listed() {
-        const IMPLEMENTED: &[u8] = &[
-            0x00, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0D, 0x0E, 0x14, 0x15, 0x16,
-            0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x20, 0x24, 0x25, 0x26, 0x27, 0x28,
-            0x29, 0x2B, 0x2C, 0x2D, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
-            0x3E, 0x40, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4B, 0x4C, 0x4D, 0x4E, 0x54, 0x55,
-            0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x60, 0x64, 0x65, 0x66, 0x67,
-            0x68, 0x69, 0x6B, 0x6C, 0x6D, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C,
-            0x7D, 0x7E, 0x80, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
-            0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0, 0xA4,
-            0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB4, 0xB5, 0xB6, 0xB7,
-            0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8,
-            0xC9, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB,
-            0xDC, 0xDD, 0xDF, 0xE0, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEB, 0xEC, 0xED, 0xEE,
-            0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD,
-        ];
-        assert_eq!(IMPLEMENTED.len(), 178);
+    fn every_opcode_is_implemented() {
         for opcode in 0..=255u8 {
             let mut cpu = Spc700::default();
             let mut ram = FlatRam::zeroed();
             ram.put(0x0200, &[opcode, 0x00, 0x00]);
             cpu.pc = 0x0200;
-            let result = cpu.step(&mut ram);
-            assert_eq!(
-                result.is_ok(),
-                IMPLEMENTED.contains(&opcode),
-                "opcode ${opcode:02X}"
-            );
+            assert!(cpu.step(&mut ram).is_ok(), "opcode ${opcode:02X}");
         }
     }
 
@@ -791,20 +782,15 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_opcode_reports_itself_and_keeps_pc() {
+    fn sleep_halts_the_core_and_later_steps_only_cost_time() {
         let mut cpu = Spc700::default();
         let mut ram = FlatRam::zeroed();
-        cpu.pc = 0x0200;
-        ram.put(0x0200, &[0x0F]); // BRK: a later slice
-        let err = cpu.step(&mut ram).unwrap_err();
-        assert_eq!(
-            err,
-            Unimplemented {
-                opcode: 0x0F,
-                address: 0x0200
-            }
-        );
-        assert_eq!(cpu.pc, 0x0200);
+        assert_eq!(run(&mut cpu, &mut ram, &[0xEF]), HALT_CYCLES);
+        assert!(cpu.halted);
+        let (pc, a) = (cpu.pc, cpu.a);
+        ram.put(pc, &[0xE8, 0x55]); // MOV A,#$55: must not run
+        assert_eq!(cpu.step(&mut ram), Ok(HALT_CYCLES));
+        assert_eq!((cpu.pc, cpu.a), (pc, a));
     }
 
     #[test]

@@ -639,3 +639,37 @@ Known gaps (for later slices):
 - A2d: $F0 and $F1 behaviour, timers, $F4–$F7 read-clear, dummy reads on stores, $F8–$FF raw storage.
 - The FlatRam test helper is duplicated in `spc700.rs` and `alu.rs`. Merge later.
 - The DIV, DAA, and DAS tests check the assumed behaviour above. They guard against regressions, not against a mismatch with hardware.
+
+## Milestone A2c: 1-bit ops, branches, CBNE/DBNZ, jumps and calls, BRK, SLEEP and STOP
+
+Concepts this slice used:
+- Splitting one large `match` across files. `control_family` is `pub(super)` and returns `Option<u8>`. `None` means "not mine", so the caller can try the next family.
+- `Option::or_else` for fall-through. In `step`, `self.alu_family(...)` returns a plain `Option<u8>`, so its borrow of `self` has ended before `or_else` takes a closure that borrows `self` again.
+- Closures as function pointers. `combine: fn(bool, bool) -> bool` accepts the non-capturing closures `|c, m| c | m`. Captures would not be allowed.
+- Match guards that bind a value: `op if (op & 0x0F) == 0x01` names the opcode and tests its low nibble, which covers all sixteen TCALLs.
+- Two-phase borrows: `self.branch(bus, !self.flag(FLAG_N), 2)` compiles because the argument reads `self` before the mutable borrow for the call is activated.
+- `wrapping_add_signed` on `u16` takes an `i16`. The relative offset is read as `i8` with `as`, which keeps the bits, then widened with `i16::from`.
+- Array destructuring: `let [lo, hi] = value.to_le_bytes();`.
+- `return None` from inside a nested `match` arm, so the outer `let cycles = match ...` never sees an invalid value.
+- `std::mem::take` again, now also to check `cpu.halted` after the loop without borrowing `self` twice.
+
+ASSUMPTIONs added in A2c (each marked in code):
+1. Relative branch offsets are added to the address of the next instruction.
+2. Direct-page bit operands (aa.b) use the P-aware direct page, like other direct-page operands.
+3. CBNE, DBNZ, BBS, BBC, CLR1, SET1, NOT1, MOV1 bit,C, JMP, CALL, PCALL, TCALL, RET and BRA leave the flags unchanged. RETI restores PSW from the stack.
+4. OR1, AND1, EOR1 and MOV1 C,bit change only C. The flag column in the 1-bit section of the reference was not checked.
+5. The absolute bit form aaa.b uses address `aa | ((ba & 0x1F) << 8)` and bit `ba >> 5`.
+6. SLEEP and STOP cost HALT_CYCLES (2) on their own step. The reference gives no cycle count for them.
+7. The halted state is cleared only by reset. The SNES APU has no interrupt sources, so nothing else wakes it.
+8. Halted time passes without running instructions. `catch_up` sets `ran` to the owed time.
+9. TCALL n pushes the return address and jumps through the word at $FFDE - 2n.
+10. BRK pushes PC, then PSW, sets B, clears I, and jumps through $FFDE. Cost 8.
+11. RETI pops PSW, then PC. Cost 6.
+12. Taken branches cost 2 more than untaken, from the reference's "untaken/taken" notation.
+
+Known gaps and cleanup:
+- The fault path cannot be reached from emulation. `apu_spc_fault()` returns None in practice. Candidates for removal in a cleanup commit: the `Unimplemented` result on `step`, the `fault` field, and the binding.
+- The `FlatRam` test helper is now duplicated in `spc700.rs`, `alu.rs`, and `control.rs`. Merge into one shared test module later.
+- The 1-bit flag column (ASSUMPTION 4) needs a check against a source.
+- The 40/13/23/2 split of the 78 opcodes is from my own count, not a counted run. The total 78 comes from 256 minus the 178 done in A2b.
+- Next: A2d, the $F0-$FF I/O page (TEST, CONTROL, timers, counters, and the dummy reads on stores).
