@@ -69,7 +69,9 @@ impl Machine {
     /// speed of the program region (PB:PC). Verify against your timing reference.
     pub fn internal_cycle(&mut self) {
         let regs = self.cpu.regs;
-        let cost = crate::bus::lorom::access_cycles(regs.pb, regs.pc, self.bus.fast_rom);
+        // Same rule as a bus access: the header bit and MEMSEL must both be set.
+        let fast = self.bus.fast_rom && self.bus.sysregs.memsel();
+        let cost = crate::bus::lorom::access_cycles(regs.pb, regs.pc, fast);
         self.bus.clock += cost;
         self.service_events();
     }
@@ -320,5 +322,30 @@ mod tests {
         m.write(0x00_420C, 0x01);
         assert_eq!(m.clock() - before, 6);
         assert_eq!(m.bus.dma.hdmaen, 0x01);
+    }
+
+    /// 32 KB LoROM image with a FastROM header (map mode $30) and a valid checksum pair.
+    fn fastrom_rom() -> Vec<u8> {
+        let mut rom = vec![0xEAu8; 0x8000];
+        rom[0x7FD5] = 0x30;
+        rom[0x7FD7] = 0x05;
+        rom[0x7FDC..0x7FDE].copy_from_slice(&0u16.to_le_bytes());
+        rom[0x7FDE..0x7FE0].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rom
+    }
+
+    #[test]
+    fn internal_cycle_follows_memsel_like_a_bus_read() {
+        let mut m = Machine::new();
+        m.load_rom(&fastrom_rom());
+        m.cpu.regs.pb = 0x80;
+        m.cpu.regs.pc = 0x8000;
+        let before = m.clock();
+        m.internal_cycle();
+        assert_eq!(m.clock() - before, 8); // MEMSEL clear: slow
+        let _ = m.bus.sysregs.write(crate::sysregs::MEMSEL, 0x01);
+        let before = m.clock();
+        m.internal_cycle();
+        assert_eq!(m.clock() - before, 6); // MEMSEL set: fast
     }
 }
