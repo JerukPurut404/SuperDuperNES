@@ -39,9 +39,13 @@ fn dot_of(at: u64) -> u16 {
 }
 
 impl Machine {
-    /// Starts the frame clock at the next scanline boundary.
-    /// Call once after loading a ROM, before the first frame runs.
+    /// Starts the frame clock at the next scanline boundary. Calling it while
+    /// the clock is already running does nothing.
     pub fn start_video(&mut self) {
+        // A second chain would run every line twice and run HDMA twice per line.
+        if self.scheduler.contains(EventKind::ScanlineStart) {
+            return;
+        }
         let next_line = self.bus.clock.div_ceil(LINE_CLOCKS) * LINE_CLOCKS;
         self.scheduler.schedule(next_line, EventKind::ScanlineStart);
     }
@@ -154,6 +158,20 @@ mod tests {
     #[test]
     fn scanlines_start_every_1364_clocks() {
         let mut m = Machine::new();
+        m.start_video();
+        let fired = m.idle(2 * LINE_CLOCKS + 1);
+        let starts: Vec<u64> = fired
+            .iter()
+            .filter(|(_, kind)| *kind == EventKind::ScanlineStart)
+            .map(|(at, _)| *at)
+            .collect();
+        assert_eq!(starts, vec![0, 1364, 2728]);
+    }
+
+    #[test]
+    fn calling_start_video_twice_keeps_one_frame_clock() {
+        let mut m = Machine::new();
+        m.start_video();
         m.start_video();
         let fired = m.idle(2 * LINE_CLOCKS + 1);
         let starts: Vec<u64> = fired

@@ -541,3 +541,11 @@ Channel 7 alternates full brightness and black on consecutive lines, so a one-li
 
 ASSUMPTION: line N of frame F starts at clock F x 357,368 + N x 1364.
 ASSUMPTION: writes to write-only registers $2130-$2133 from channels 0-6 are harmless. The mode 1 renderer does not read them.
+
+## Milestone 6b fix: start_video is idempotent
+
+start_video scheduled the frame clock's first event without checking whether a
+clock was already running. Two calls gave two chains, and each line ran twice.
+The fix asks the scheduler whether a ScanlineStart is already pending. Lesson: a
+function that starts a repeating process must check that the process is not
+already running, because callers can invoke it more than once.

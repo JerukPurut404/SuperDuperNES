@@ -70,6 +70,11 @@ impl Scheduler {
         self.heap.is_empty()
     }
 
+    /// True when at least one event of this kind is pending.
+    pub fn contains(&self, kind: EventKind) -> bool {
+        self.heap.iter().any(|Reverse((_, _, k))| *k == kind)
+    }
+
     pub fn save(&self, out: &mut StateWriter) {
         // Sorting makes the bytes independent of the heap's internal layout.
         let mut items: Vec<(u64, u64, EventKind)> =
