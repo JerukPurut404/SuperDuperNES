@@ -36,8 +36,18 @@ impl Machine {
     }
 
     pub fn load_rom(&mut self, image: &[u8]) {
+        // Remember whether the frontend had video running, so a reload keeps it running.
+        let video_was_running = self
+            .scheduler
+            .contains(crate::scheduler::EventKind::ScanlineStart);
         self.bus.load_rom(image);
         self.cpu.reset(&self.bus);
+        // Drop every event from the previous ROM, including NMI and IRQ events
+        // that would otherwise fire into the new program.
+        self.scheduler = crate::scheduler::Scheduler::default();
+        if video_was_running {
+            self.start_video();
+        }
     }
 
     pub fn clock(&self) -> u64 {
@@ -262,5 +272,43 @@ mod tests {
         b.load_state(&blob).expect("load should succeed");
         assert_ne!(b.bus.peek(u32::from(RDNMI)) & 0x80, 0);
         assert_eq!(b.save_state(), blob);
+    }
+}
+
+#[cfg(test)]
+mod load_rom_tests {
+    use super::*;
+    use crate::scheduler::EventKind;
+
+    #[test]
+    fn load_rom_clears_events_left_from_the_previous_rom() {
+        let mut m = Machine::new();
+        m.start_video();
+        m.scheduler.schedule(10_000_000, EventKind::Nmi);
+        m.load_rom(&[0xEA; 0x8000]);
+        assert!(!m.scheduler.contains(EventKind::Nmi));
+    }
+
+    #[test]
+    fn load_rom_keeps_video_running_when_it_was_running() {
+        let mut m = Machine::new();
+        m.start_video();
+        m.load_rom(&[0xEA; 0x8000]);
+        assert!(m.scheduler.contains(EventKind::ScanlineStart));
+    }
+
+    #[test]
+    fn load_rom_does_not_start_video_when_it_was_off() {
+        let mut m = Machine::new();
+        m.load_rom(&[0xEA; 0x8000]);
+        assert!(!m.scheduler.contains(EventKind::ScanlineStart));
+    }
+
+    #[test]
+    fn load_rom_zeroes_wram() {
+        let mut m = Machine::new();
+        m.bus.write(0x7E_0000, 0x55);
+        m.load_rom(&[0xEA; 0x8000]);
+        assert_eq!(m.bus.peek(0x7E_0000), 0);
     }
 }

@@ -124,7 +124,8 @@ impl Bus {
     }
 
     /// Stores a ROM image. A 512-byte copier header is removed when present.
-    /// Resets system registers, DMA registers, and the WRAM port address.
+    /// Clears WRAM, system registers, DMA registers, the WRAM port address,
+    /// pending interrupt requests, and the PPU and APU.
     /// Cartridge SRAM is zeroed and resized from the header. The frontend must
     /// call `load_sram` after this to restore a saved `.srm` file.
     pub fn load_rom(&mut self, image: &[u8]) {
@@ -134,6 +135,10 @@ impl Bus {
         self.apu = Apu::starting_at(self.clock);
         self.dma_request = 0;
         self.wram_addr = 0;
+        // A reload starts from the same state as a fresh power-on.
+        self.wram.fill(0);
+        self.pending = Requests::default();
+        self.open_bus = 0;
         self.rom = if image.len() % 1024 == 512 {
             image[512..].to_vec()
         } else {
@@ -199,7 +204,7 @@ impl Bus {
     }
 
     /// DMA read from the B-bus ($2100-$21FF). No clock charge.
-    /// Unhandled B-bus registers return open bus until the PPU and APU exist.
+    /// B-bus registers that no device answers return open bus.
     pub fn dma_b_read(&mut self, reg: u16) -> u8 {
         let found = self.io_read(reg);
         let value = found.unwrap_or_else(|| self.unmapped_value());
