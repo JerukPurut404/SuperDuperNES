@@ -220,6 +220,18 @@ impl PyMachine {
         self.inner.bus.apu.spc_cycles()
     }
 
+    /// Drains queued stereo output as planar little-endian i16: all left
+    /// samples, then all right samples. 32 kHz; 4 bytes per frame.
+    fn get_audio<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let planar = self.inner.bus.apu.take_audio();
+        PyBytes::new_bound(py, &planar)
+    }
+
+    /// Frames dropped because the audio queue overflowed.
+    fn audio_dropped(&self) -> u64 {
+        self.inner.bus.apu.audio_dropped()
+    }
+
     fn set_buttons(&mut self, pad: usize, bits: u16) -> PyResult<()> {
         if self.inner.set_buttons(pad, bits) {
             Ok(())

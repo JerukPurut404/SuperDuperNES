@@ -772,3 +772,63 @@ Carried from earlier milestones:
 - `MASTER_DENOMINATOR` 118,125 and `SPC_NUMERATOR` 5632 (A1).
 - Known SPC700 gaps: the $F4-$F7 OR rule is not modelled; TEST wait states are
   ignored; timers advance per instruction.
+
+## A4: S-DSP
+
+Built: register file behind $F2/$F3 with $80–$FF read-only mirrors; eight
+voices (BRR fetch, 4-point Gaussian interpolation, pitch, noise, envelope,
+ENVX/OUTX/ENDX); the global counter; the noise generator; the echo unit (ring,
+FIR, feedback); the main mix; a 32 kHz stereo output queue exposed as
+`get_audio()` (planar little-endian i16).
+
+Sources: Anomie's S-DSP documentation (rev 1212, with jwdonal's updates) for
+BRR, the counter, envelope, mixing, echo and register layout. The envelope rate
+table and the Gaussian construction were supplied by the user; the construction
+reproduces the three published Gaussian taps (0, 58, 1305). The Gaussian table
+is stored as a literal, generated once from that construction.
+
+Tests: unit tests in each DSP module and in `dsp/mod.rs`; `tests/test_audio.py`
+covers planar layout, draining, a keyed tone and save-state behaviour.
+
+ASSUMPTIONs in this milestone:
+- KON and KOFF are polled on even output samples counted from power-on. The
+  reference's other poll phase (cycles 62 and 126) is not modelled. Writes
+  between polls stay pending.
+- Registers are snapshotted once per output sample. The 32-slot register-access
+  cycles (VxVOL, VxSRCN, VxPITCH, ENDX, ENVX, OUTX, echo ESA/EDL/EFB/EVOL, FLG)
+  are NOT modelled. Deferred. A write during a sample takes effect on the next.
+- Noise updates before the voices in each sample. The counter ticks once per
+  sample, after the voices.
+- The DSP phase starts at SPC cycle 0 at power-on.
+- KON while KOFF or FLG bit 7 is set: not implemented. The doc says no output.
+- Voice: per-sample input snapshot; BRR group fetch is atomic; coincident
+  KON/KOFF restarts the BRR reader and leaves the envelope in Release; cold-start
+  ring and cursors are zero; KON preroll maps to samples #0–#6; the ring-to-index
+  mapping (`head` is the oldest group; interpolation at `head + (index >> 12)`)
+  is read from the doc.
+- BRR: `clip15` is sign-preserving; arithmetic shifts round toward negative
+  infinity.
+- Envelope: GAIN-mode thresholds; linear and exponential steps use the clamped
+  level as the base; Bent Increase uses the pre-clamp value (doc step 4); the
+  Attack-to-Decay test fires for negative raw values. Stage transitions run in
+  every mode (doc CRITICAL NOTE). The fastest attack reaches Decay after two
+  samples.
+- Volume: `(sample * VxVOL) >> 7`. The bus is clamped to 16 bits after each
+  addition.
+- Gaussian: `(v + 0.5) as i16` truncation is not round-to-nearest for negative
+  values. The table has no negative entries.
+- Echo: EFB and EVOL compute `(sample * vol) >> 7` and cast to 16 bits after the
+  shift. The doc writes the EFB cast before the shift. The echo mix uses
+  post-VxVOL voice samples. The ring index advances after the write, and the
+  length is latched while the index is 0. Register-access cycles of ESA, EDL,
+  EFB, EVOL and FLG bit 5 are not modelled.
+- Output queue: 8192 frames. Overflow drops the oldest frame and counts it.
+  The queue is I/O: it is not saved, and a loaded state starts empty.
+- `Dsp` equality compares emulation state only and ignores the queue. Any new
+  field of `Dsp` must be added to the manual `PartialEq`.
+
+Carried from earlier milestones:
+- DAA, DAS and DIV algorithms (A2b).
+- 13-bit bit-address encoding for the 1-bit instructions (A2c).
+- `MASTER_DENOMINATOR` 118,125 and `SPC_NUMERATOR` 5632 (A1).
+- `STATE_VERSION` 17 (A4 format, uncommitted until this milestone closes).
