@@ -720,3 +720,55 @@ Known gaps after A2d:
 - ASSUMPTION carried forward: DAA, DAS and DIV algorithms. No primary source was found.
 
 Counts: 345 Rust, 77 pytest.
+
+## A3: original IPL boot ROM
+
+The IPL routine in `core/src/apu/ipl.rs` is our own code, written from the
+boot protocol and the SPC700 instruction table. It is not Nintendo's routine,
+and no bytes were copied from it. Each opcode byte was checked by hand against
+the instruction table page.
+
+Mapping: while $F1 bit 7 is set (power-on $B0), reads of $FFC0-$FFFF return
+the IPL. Writes always go to ARAM, so clearing bit 7 exposes the RAM beneath.
+The reset vector at $FFFE is read through the overlay, so the SPC700 starts at
+$FFC0 after reset. This replaces the earlier ASSUMPTION that reset read zeroed
+ARAM and started at $0000.
+
+Size budget: the 64-byte window minus the 2-byte reset vector leaves 62 bytes
+of code. The first layout needed 65 bytes, so three spec changes were made:
+1. `mov y,#0` became `dec y`. This works only if the block flag is $01. ASSUMPTION.
+2. `mov x,#0` became `mov x,a`. This relies on A being 0 on the entry path,
+   which the entry test checks.
+3. `clrv` was dropped from entry. The entry PSW is $02 only when V and H were
+   clear before the jump. CLRP clears P and CLRC clears C. ASSUMPTION.
+
+Protocol: the CPU waits for the signature ($AA on port 0, $BB on port 1), then
+sends a kick byte. Each block sends a destination on ports 2-3, flag $01 on
+port 1, and the kick on port 0. Each data byte is then sent on port 1 with its
+index on port 0, and the routine echoes the index. The next kick is
+`(last index + 2) | 1`, which can never equal a data index. Entry sends flag
+$00, then the entry address, then the kick. The routine echoes the kick and
+jumps through the pointer.
+
+Tests: four unit tests in `ipl.rs` (reset vector, zero fill, block store with
+entry registers, index wrap). Overlay tests in `mod.rs` cover reads and writes
+with bit 7 set and cleared. `tests/test_apu.py` covers the CPU-side upload,
+the index wrap, unmapping, the SLEEP halt, and a positive control that runs
+the same program without SLEEP.
+
+ASSUMPTIONs in this milestone:
+- Block flag is $01 and `dec y` depends on it.
+- Entry PSW is $02 when V and H were clear before the jump; V and H are
+  inherited from game code otherwise.
+- A and Y are 0 on the entry path (`mov x,a` depends on it).
+- The zero fill covers $01-$EF and leaves $00 alone, so the first `movw $00,YA`
+  overwrites $00-$01 by design.
+- Hardware timing of the last-data acknowledge is not modelled. Real games may
+  need IRQ/NMI off during upload; the emulator does not check this.
+
+Carried from earlier milestones:
+- 13-bit bit-address encoding for the 1-bit instructions (A2c).
+- DAA, DAS and DIV algorithms (A2b).
+- `MASTER_DENOMINATOR` 118,125 and `SPC_NUMERATOR` 5632 (A1).
+- Known SPC700 gaps: the $F4-$F7 OR rule is not modelled; TEST wait states are
+  ignored; timers advance per instruction.

@@ -1,9 +1,12 @@
-"""APU tests: port latches, ARAM, DSP ports, the SPC clock, and SPC700 halts.
+"""APU tests: port latches, ARAM, DSP ports, the SPC clock, the IPL boot
+routine, and SPC700 halts.
 
-Until A3 maps the boot routine, the SPC700 runs code placed in ARAM from $0000.
-These tests drive the SPC side through apu_spc_read and apu_spc_write.
+After reset the SPC700 starts at $FFC0 in the IPL boot ROM. Tests that need
+their own code clear $F1 bit 7 first (which unmaps the IPL) and place the
+code at $FFC0. The boot protocol test drives the upload from the CPU side
+through $2140-$2143. The SPC side is driven through apu_spc_read and
+apu_spc_write.
 """
-
 import sdnes
 
 ROM_SIZE = 0x8000
@@ -12,6 +15,12 @@ FRAME_CLOCKS = 262 * LINE_CLOCKS
 SPC_NUMERATOR = 5632          # ASSUMPTION: from memory, see RUST-NOTES.md
 MASTER_DENOMINATOR = 118_125  # ASSUMPTION: from memory, see RUST-NOTES.md
 MAX_INSTRUCTION_CYCLES = 12   # DIV, the longest opcode in the reference tables
+
+IPL_FIRST = 0xFFC0
+CONTROL = 0xF1
+
+STEP = 200       # master clocks between polls of a CPU port
+LIMIT = 20_000   # polls before a wait is declared stuck
 
 
 def make_rom():
@@ -24,6 +33,55 @@ def make_rom():
     rom[0x7FDE:0x7FE0] = bytes([0xFF, 0xFF])    # checksum
     rom[0x7FFC:0x7FFE] = bytes([0x00, 0x80])    # reset vector -> $8000
     return bytes(rom)
+
+
+def unmap_ipl(m):
+    """Clear $F1 bit 7 so $FFC0-$FFFF is plain RAM again."""
+    m.apu_spc_write(CONTROL, 0x00)
+
+
+def wait_for(m, port, value):
+    """Poll CPU port `port` until it reads `value`. Fails if it never does.
+    Time passes between polls, because the SPC only runs when a port is touched
+    or the clock moves."""
+    for _ in range(LIMIT):
+        if m.read(0x2140 + port) == value:
+            return
+        m.idle(STEP)
+    raise AssertionError(f"port {port} never showed {value:#04x}")
+
+
+def send(m, port, value):
+    m.write(0x2140 + port, value)
+
+
+def wait_for_signature(m):
+    wait_for(m, 0, 0xAA)
+    wait_for(m, 1, 0xBB)
+
+
+def upload_block(m, kick, dest, data):
+    """CPU side of one block of the boot protocol. Returns the next kick."""
+    send(m, 2, dest & 0xFF)
+    send(m, 3, dest >> 8)
+    send(m, 1, 0x01)
+    send(m, 0, kick)
+    wait_for(m, 0, kick)
+    index = 0
+    for byte in data:
+        send(m, 1, byte)
+        send(m, 0, index)
+        wait_for(m, 0, index)
+        index = (index + 1) & 0xFF
+    return ((index + 1) & 0xFF) | 1
+
+
+def send_entry(m, kick, entry):
+    """CPU side of the entry step: flag 0, then the kick."""
+    send(m, 2, entry & 0xFF)
+    send(m, 3, entry >> 8)
+    send(m, 1, 0x00)
+    send(m, 0, kick)
 
 
 def test_cpu_writes_reach_the_spc_side():
@@ -56,7 +114,6 @@ def test_aram_and_dsp_ports_store_values():
         m.apu_spc_write(addr, value)
     for addr, value in cells:
         assert m.apu_spc_read(addr) == value
-
     m.apu_spc_write(0xF2, 0x0C)   # select DSP register $0C
     m.apu_spc_write(0xF3, 0x7F)
     m.apu_spc_write(0xF2, 0x1C)   # select DSP register $1C
@@ -94,26 +151,73 @@ def test_apu_state_survives_a_save_state():
     assert restored.apu_spc_read(0x0200) == 0xAB
 
 
-def test_sleep_halts_the_spc_and_survives_a_save():
-    # Program at $0000: SLEEP, then MOV A,#$55 and MOV $F4,A. If the SPC ran
-    # the MOVs, the CPU would read $55 on port $2140. Halted, it reads zero.
+def test_ipl_is_mapped_at_reset_and_unmaps_when_bit_7_clears():
     m = sdnes.Machine(make_rom())
-    m.apu_spc_write(0x0000, 0xEF)   # SLEEP
-    m.apu_spc_write(0x0001, 0xE8)   # MOV A,#$55
-    m.apu_spc_write(0x0002, 0x55)
-    m.apu_spc_write(0x0003, 0xC4)   # MOV $F4,A
-    m.apu_spc_write(0x0004, 0xF4)
+    assert m.apu_spc_read(IPL_FIRST) == 0x20   # CLRP: the first IPL byte
+    assert m.apu_spc_read(0xFFFE) == 0xC0      # reset vector, low byte
+    assert m.apu_spc_read(0xFFFF) == 0xFF
+    m.apu_spc_write(0xFFC0, 0x99)              # writes still go to RAM
+    assert m.apu_spc_read(IPL_FIRST) == 0x20   # reads still show the ROM
+    unmap_ipl(m)
+    assert m.apu_spc_read(IPL_FIRST) == 0x99
+
+
+def test_a_block_is_uploaded_over_the_ports_and_the_entry_runs():
+    m = sdnes.Machine(make_rom())
+    wait_for_signature(m)
+    program = [0x8F, 0x77, 0xF4]               # MOV $F4,#$77
+    kick = upload_block(m, 0xCC, 0x0200, program)
+    assert kick == 0x05
+    assert [m.apu_spc_read(0x0200 + i) for i in range(3)] == program
+    send_entry(m, kick, 0x0200)
+    wait_for(m, 0, 0x77)                       # the entry program ran
+
+
+def test_the_index_wraps_and_the_page_advances():
+    m = sdnes.Machine(make_rom())
+    wait_for_signature(m)
+    data = [(n & 0xFF) ^ 0x5A for n in range(258)]
+    upload_block(m, 0xCC, 0x0300, data)
+    assert m.apu_spc_read(0x0300) == 0x5A
+    assert m.apu_spc_read(0x03FF) == 0xA5
+    assert m.apu_spc_read(0x0400) == 0x5A
+    assert m.apu_spc_read(0x0401) == 0x5B
+
+
+def test_sleep_halts_the_spc_and_survives_a_save():
+    # Program at $FFC0 once the IPL is unmapped: SLEEP, then MOV A,#$55 and
+    # MOV $F4,A. If the SPC ran the MOVs, the CPU would read $55 on port $2140.
+    m = sdnes.Machine(make_rom())
+    unmap_ipl(m)
+    m.apu_spc_write(0xFFC0, 0xEF)   # SLEEP
+    m.apu_spc_write(0xFFC1, 0xE8)   # MOV A,#$55
+    m.apu_spc_write(0xFFC2, 0x55)
+    m.apu_spc_write(0xFFC3, 0xC4)   # MOV $F4,A
+    m.apu_spc_write(0xFFC4, 0xF4)
     m.idle(1000)                    # 47 SPC cycles owed
-    m.read(0x2140)                  # a CPU port access catches the SPC up
     assert m.read(0x2140) == 0
     restored = sdnes.Machine(make_rom())
     restored.load_state(m.save_state())
     restored.idle(5000)
-    restored.read(0x2140)
     assert restored.read(0x2140) == 0, "the halt must survive a save and load"
 
 
+def test_the_same_program_without_sleep_writes_the_port():
+    # Positive control for the test above: without SLEEP the MOVs run, so the
+    # halt test passes only because SLEEP stopped them.
+    m = sdnes.Machine(make_rom())
+    unmap_ipl(m)
+    m.apu_spc_write(0xFFC0, 0xE8)   # MOV A,#$55
+    m.apu_spc_write(0xFFC1, 0x55)
+    m.apu_spc_write(0xFFC2, 0xC4)   # MOV $F4,A
+    m.apu_spc_write(0xFFC3, 0xF4)
+    m.idle(1000)
+    assert m.read(0x2140) == 0x55
+
+
 def test_timer_two_ticks_every_sixteen_spc_cycles():
+    # $F1 = 0x04 also unmaps the IPL, so the SPC runs zeroed RAM (NOPs) from
+    # $FFC0 and wraps through $FFFF.
     m = sdnes.Machine(make_rom())
     m.apu_spc_write(0xF1, 0x04)   # enable timer 2
     m.apu_spc_write(0xFC, 0x01)   # divide by 1
