@@ -831,4 +831,29 @@ Carried from earlier milestones:
 - DAA, DAS and DIV algorithms (A2b).
 - 13-bit bit-address encoding for the 1-bit instructions (A2c).
 - `MASTER_DENOMINATOR` 118,125 and `SPC_NUMERATOR` 5632 (A1).
-- `STATE_VERSION` 17 (A4 format, uncommitted until this milestone closes).
+- `STATE_VERSION` 17 (A4 format, committed in 6c3a4fe).
+
+## F1: desktop frame loop
+
+Scope: SDL display, SDL audio output and the frame loop. No keyboard input mapping and no saves yet.
+
+What was built:
+- `frontend/convert.py`: BGR555 to RGBA8888 (`expand_bgr555`) and planar to interleaved int16 (`planar_to_interleaved`). Pure NumPy, no SDL.
+- `frontend/display.py`: one SDL2 window, one streaming ABGR8888 texture, nearest-neighbour scaling, no vsync.
+- `frontend/audio.py`: one SDL2 queued-audio device, 32000 Hz, stereo, int16 LE, capped at 100 ms of queued audio.
+- `frontend/app.py`: frame loop on `HeadlessRunner`. Each frame runs `run_frame`, presents the framebuffer and queues the audio. Escape or closing the window ends the loop.
+- `desktop_platform/inputs.py`: button bit layout. Docstring corrected: `$4218` (JOY1L) is the low byte and `$4219` (JOY1H) the high byte.
+- `pyproject.toml`: `frontend` extra with `pysdl2` and `pysdl2-dll`.
+
+ASSUMPTION list:
+- `MASTER_CLOCK_HZ = 21_477_272` is used only for wall-clock pacing. Not checked against a second source.
+- Frame length is 262 x 1364 = 357,368 master clocks, inherited from `core/src/frame.rs`.
+- Pacing resets the deadline when the loop falls more than 100 ms behind. It does not run fast to catch up.
+- The audio queue is capped at 100 ms. A block that would exceed the cap is dropped and counted.
+- Default window scale is 3. Scaling is nearest-neighbour and the renderer does not sync to vsync.
+- Dependency floors `pysdl2>=0.9.16` and `pysdl2-dll>=2.28` are chosen, not verified.
+- The SDL calls were written from memory of the pysdl2 API. The dummy-driver tests confirm the calls run. They do not check real timing or real output.
+- Tests use SDL's `dummy` video and audio drivers. The synthetic test ROM (reset vector `$8000`, map-mode byte `$20`) is test-only.
+- `run_until` may overshoot by up to 100 master clocks per frame (same bound as `test_headless.py`).
+
+Verification at this commit: 435 Rust, 109 pytest. The pysdl2 import emits one `UserWarning` naming the SDL binaries loaded (pysdl2-dll 2.32.10). It is harmless.

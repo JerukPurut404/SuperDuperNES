@@ -1,5 +1,7 @@
-"""SNES joypad bits, in the same layout as the hardware auto-joypad registers
-($4218 = high byte, $4219 = low byte), so a 16-bit value can be written straight through."""
+"""SNES joypad bits, in the same layout as the hardware auto-joypad registers.
+$4219 (JOY1H) is the high byte and $4218 (JOY1L) the low byte, so the 16-bit
+value (high << 8) | low uses the bit positions below.
+"""
 
 
 class Button:
