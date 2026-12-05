@@ -708,3 +708,15 @@ Known gaps after A2d:
 - TEST wait states are ignored. The reference says software should never change TEST.
 - Timers advance once per instruction, not once per cycle. An instruction that reads a timer output sees the count from the previous boundary.
 - A catch-up loops once per timer tick. For T2 that is about 1,064 iterations per frame. Fine now; watch it if a very long idle is ever run at once.
+
+## A2f: SPC700 fault path removed
+
+- The `Unimplemented` fault path is gone. `Spc700::step` returns `u8`, every opcode is handled by the ALU or control family, and the final match arm is `unreachable!`. Reaching it would mean the opcode table has a gap, not a runtime condition.
+- `apu_spc_fault` is removed from the Python bindings and `tests/test_apu.py`.
+- `STATE_VERSION` 15 to 16, because the fault field is no longer saved.
+- SLEEP (EF) costs 3 cycles and STOP (FF) costs 2, from the instruction table. Both previously charged `HALT_CYCLES`.
+- ASSUMPTION: a step taken while halted costs `HALT_CYCLES` (2). The instruction table gives no cost for that case. Halted time fills the remaining owed cycles, so the totals per catch-up are unchanged.
+- ASSUMPTION carried forward: 13-bit bit-address encoding `aa | ((ba & 0x1F) << 8)`, with the bit number from `ba >> 5`.
+- ASSUMPTION carried forward: DAA, DAS and DIV algorithms. No primary source was found.
+
+Counts: 345 Rust, 77 pytest.

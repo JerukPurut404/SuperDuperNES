@@ -15,10 +15,6 @@
 //! Halts: SLEEP and STOP halt the SPC700 until reset. Time keeps passing, but
 //! no instruction runs.
 //!
-//! Faults: since A2c every SPC700 opcode is implemented, so the fault path
-//! cannot be reached from emulation. It stays as a guard: if it ever fires, the
-//! SPC700 stops and time keeps passing. A test sets it directly.
-//!
 //! ASSUMPTION: until A3 maps the IPL boot ROM, the reset vector at $FFFE reads
 //! zeroed ARAM. The SPC700 therefore starts at $0000 and runs NOPs.
 
@@ -28,7 +24,7 @@ pub mod timers;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use clock::SpcClock;
-use spc700::{Spc700, SpcBus, Unimplemented};
+use spc700::{Spc700, SpcBus};
 use timers::{Timer, PERIODS};
 
 /// CPU-side port addresses.
@@ -70,8 +66,6 @@ pub struct Apu {
     /// SPC cycles advanced so far: executed instructions plus halted time.
     ran: u64,
     cpu: Spc700,
-    /// Set when the SPC700 meets an opcode it cannot run. Unreachable after A2c.
-    fault: Option<Unimplemented>,
     aram: Vec<u8>,
     /// Written by the CPU at $2140-$2143; read by the SPC700 at $F4-$F7.
     cpu_to_spc: [u8; 4],
@@ -103,7 +97,6 @@ impl Apu {
             clock: SpcClock::starting_at(master),
             ran: 0,
             cpu: Spc700::default(),
-            fault: None,
             // Allocated once. The hot path never allocates.
             aram: vec![0; ARAM_SIZE],
             // ASSUMPTION: the ports, dividers, outputs and DSP registers power
@@ -130,26 +123,13 @@ impl Apu {
     pub fn catch_up(&mut self, master: u64) {
         self.clock.advance_to(master);
         let owed = self.clock.cycles();
-        if self.fault.is_some() {
-            // Faulted: time still passes, but no instruction runs.
-            self.advance_ran(owed);
-            return;
-        }
         // Rust does not allow `self.cpu` and `self` to be borrowed mutably at
         // the same time, so the CPU is moved out while it runs.
         let mut cpu = std::mem::take(&mut self.cpu);
         while self.ran < owed && !cpu.halted {
-            match cpu.step(self) {
-                Ok(cycles) => {
-                    let to = self.ran + u64::from(cycles);
-                    self.advance_ran(to);
-                }
-                Err(fault) => {
-                    self.fault = Some(fault);
-                    self.advance_ran(owed);
-                    break;
-                }
-            }
+            let cycles = cpu.step(self);
+            let to = self.ran + u64::from(cycles);
+            self.advance_ran(to);
         }
         // Halted: the rest of the owed time passes with no instruction.
         if cpu.halted {
@@ -183,11 +163,6 @@ impl Apu {
     /// MAX_INSTRUCTION_CYCLES past it.
     pub fn spc_cycles(&self) -> u64 {
         self.ran
-    }
-
-    /// The fault that stopped the SPC700, if any. Always None in practice after A2c.
-    pub fn spc_fault(&self) -> Option<Unimplemented> {
-        self.fault
     }
 
     /// CPU read of port `index` (0 to 3, the offset from $2140).
@@ -288,10 +263,6 @@ impl Apu {
         out.put_u16(self.cpu.pc);
         out.put_u8(self.cpu.psw);
         out.put_bool(self.cpu.halted);
-        out.put_bool(self.fault.is_some());
-        let (opcode, address) = self.fault.map_or((0, 0), |f| (f.opcode, f.address));
-        out.put_u8(opcode);
-        out.put_u16(address);
         out.put_bytes(&self.cpu_to_spc);
         out.put_bytes(&self.spc_to_cpu);
         out.put_u8(self.test);
@@ -327,10 +298,6 @@ impl Apu {
             psw,
             halted,
         };
-        let faulted = input.get_bool()?;
-        let opcode = input.get_u8()?;
-        let address = input.get_u16()?;
-        let fault = faulted.then_some(Unimplemented { opcode, address });
 
         let mut cpu_to_spc = [0u8; 4];
         cpu_to_spc.copy_from_slice(&input.get_bytes(4)?);
@@ -354,7 +321,6 @@ impl Apu {
             clock,
             ran,
             cpu,
-            fault,
             aram,
             cpu_to_spc,
             spc_to_cpu,
@@ -636,7 +602,6 @@ mod tests {
         apu.catch_up(1000);
         assert_eq!(apu.spc_cycles(), 48);
         assert_eq!(apu.cpu.pc, 0x0018);
-        assert_eq!(apu.spc_fault(), None);
     }
 
     #[test]
@@ -660,30 +625,11 @@ mod tests {
         apu.spc_write(0x0002, 0x55);
         apu.catch_up(1000);
         assert!(apu.cpu.halted);
-        assert_eq!(apu.spc_fault(), None, "SLEEP is a halt, not a fault");
         assert_eq!((apu.cpu.pc, apu.cpu.a), (0x0001, 0x00));
         assert_eq!(apu.spc_cycles(), 47);
         apu.catch_up(5000); // owed 238: time passes, nothing runs
         assert_eq!(apu.spc_cycles(), 238);
         assert_eq!((apu.cpu.pc, apu.cpu.a), (0x0001, 0x00));
-    }
-
-    #[test]
-    fn a_recorded_fault_stops_the_spc_and_time_keeps_passing() {
-        // After A2c no opcode reaches the fault path, so the guard is tested by
-        // setting the fault directly. Address 0000 holds NOPs, which would move
-        // PC if the guard did not stop them.
-        let mut apu = Apu::new();
-        apu.fault = Some(Unimplemented {
-            opcode: 0x00,
-            address: 0x0000,
-        });
-        apu.catch_up(1000);
-        assert_eq!(apu.spc_cycles(), 47);
-        assert_eq!(apu.cpu.pc, 0x0000);
-        apu.catch_up(5000);
-        assert_eq!(apu.spc_cycles(), 238);
-        assert_eq!(apu.cpu.pc, 0x0000);
     }
 
     #[test]
@@ -698,27 +644,5 @@ mod tests {
         let restored = Apu::parse(&mut input).expect("parse should succeed");
         assert_eq!(restored, apu);
         assert!(restored.cpu.halted);
-        assert_eq!(restored.spc_fault(), None);
-    }
-
-    #[test]
-    fn fault_guard_survives_a_save_state() {
-        let mut apu = Apu::new();
-        apu.fault = Some(Unimplemented {
-            opcode: 0x5C,
-            address: 0x1234,
-        });
-        let mut out = StateWriter::new();
-        apu.save(&mut out);
-        let mut input = StateReader::new(out.into_bytes());
-        let restored = Apu::parse(&mut input).expect("parse should succeed");
-        assert_eq!(restored, apu);
-        assert_eq!(
-            restored.spc_fault(),
-            Some(Unimplemented {
-                opcode: 0x5C,
-                address: 0x1234,
-            })
-        );
     }
 }

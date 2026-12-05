@@ -11,13 +11,15 @@
 //! - CBNE, DBNZ, BBS, BBC, CLR1, SET1, NOT1, MOV1 bit,C, jumps, calls and
 //!   returns leave the flags unchanged. RETI restores PSW from the stack.
 //! - OR1, AND1, EOR1 and MOV1 C,bit change only C.
-//! - SLEEP and STOP cost HALT_CYCLES on their own step, then the core halts.
+//! - SLEEP costs 3 cycles and STOP 2 on their own step (instruction table), then the core halts.
 //!   The reference gives no cycle count for them.
 //!
 //! The absolute bit form aaa.b takes two bytes, aa then ba. The address is
 //! aa | ((ba & 0x1F) << 8) and the bit number is ba >> 5.
 
-use super::{Spc700, SpcBus, FLAG_B, FLAG_C, FLAG_I, FLAG_N, FLAG_V, FLAG_Z, HALT_CYCLES};
+use super::{
+    Spc700, SpcBus, FLAG_B, FLAG_C, FLAG_I, FLAG_N, FLAG_V, FLAG_Z, SLEEP_CYCLES, STOP_CYCLES,
+};
 
 /// Reads a 16-bit little-endian word. The high byte is at addr + 1, wrapping at 16 bits.
 fn read_word(bus: &mut dyn SpcBus, addr: u16) -> u16 {
@@ -104,10 +106,14 @@ impl Spc700 {
             }
             0x0F => self.brk(bus),
 
-            // Halts. Nothing wakes the SPC700 on the SNES.
-            0xEF | 0xFF => {
+            // SLEEP and STOP both halt. Nothing wakes the SPC700 on the SNES.
+            0xEF => {
                 self.halted = true;
-                HALT_CYCLES
+                SLEEP_CYCLES
+            }
+            0xFF => {
+                self.halted = true;
+                STOP_CYCLES
             }
 
             // 1-bit operations on absolute addresses.
@@ -292,7 +298,7 @@ mod tests {
     fn run(cpu: &mut Spc700, ram: &mut FlatRam, code: &[u8]) -> u8 {
         ram.put(0x0200, code);
         cpu.pc = 0x0200;
-        cpu.step(ram).expect("opcode should be implemented")
+        cpu.step(ram)
     }
 
     #[test]
@@ -413,7 +419,7 @@ mod tests {
         assert_eq!((ram.at(0x01EF), ram.at(0x01EE)), (0x02, 0x03));
         ram.put(0x0300, &[0x6F]); // RET
         cpu.pc = 0x0300;
-        assert_eq!(cpu.step(&mut ram), Ok(5));
+        assert_eq!(cpu.step(&mut ram), 5);
         assert_eq!((cpu.pc, cpu.sp), (0x0203, 0xEF));
     }
 
@@ -469,7 +475,7 @@ mod tests {
     fn stop_halts_the_core() {
         let mut cpu = Spc700::default();
         let mut ram = FlatRam::zeroed();
-        assert_eq!(run(&mut cpu, &mut ram, &[0xFF]), HALT_CYCLES);
+        assert_eq!(run(&mut cpu, &mut ram, &[0xFF]), STOP_CYCLES);
         assert!(cpu.halted);
     }
 }

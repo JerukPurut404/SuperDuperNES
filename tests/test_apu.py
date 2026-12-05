@@ -105,13 +105,11 @@ def test_sleep_halts_the_spc_and_survives_a_save():
     m.apu_spc_write(0x0004, 0xF4)
     m.idle(1000)                    # 47 SPC cycles owed
     m.read(0x2140)                  # a CPU port access catches the SPC up
-    assert m.apu_spc_fault() is None, "SLEEP is a halt, not a fault"
     assert m.read(0x2140) == 0
     restored = sdnes.Machine(make_rom())
     restored.load_state(m.save_state())
     restored.idle(5000)
     restored.read(0x2140)
-    assert restored.apu_spc_fault() is None
     assert restored.read(0x2140) == 0, "the halt must survive a save and load"
 
 

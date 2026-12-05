@@ -220,16 +220,6 @@ impl PyMachine {
         self.inner.bus.apu.spc_cycles()
     }
 
-    /// The SPC700's fault as (opcode, address), or None while it runs.
-    /// A fault halts the SPC700 until the APU is rebuilt by load_rom.
-    fn apu_spc_fault(&self) -> Option<(u8, u16)> {
-        self.inner
-            .bus
-            .apu
-            .spc_fault()
-            .map(|f| (f.opcode, f.address))
-    }
-
     fn set_buttons(&mut self, pad: usize, bits: u16) -> PyResult<()> {
         if self.inner.set_buttons(pad, bits) {
             Ok(())

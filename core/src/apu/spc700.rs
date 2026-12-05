@@ -37,16 +37,13 @@ pub const FLAG_I: u8 = 0x04;
 pub const FLAG_Z: u8 = 0x02;
 pub const FLAG_C: u8 = 0x01;
 
-/// Cycles charged per step while halted, and for SLEEP and STOP themselves.
-/// ASSUMPTION: the reference gives no cycle count for these two opcodes.
+/// Cycles charged per step while halted.
+/// ASSUMPTION: the instruction table gives no cost for a halted step.
 pub const HALT_CYCLES: u8 = 2;
-
-/// An opcode this slice does not implement. PC is left at the opcode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unimplemented {
-    pub opcode: u8,
-    pub address: u16,
-}
+/// SLEEP, from the instruction table.
+pub const SLEEP_CYCLES: u8 = 3;
+/// STOP, from the instruction table.
+pub const STOP_CYCLES: u8 = 2;
 
 /// SPC700 registers. PSW is one byte and is the only copy of the flags.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -201,14 +198,13 @@ impl Spc700 {
     }
 
     /// Runs one instruction and returns its cycle count.
-    /// On an unimplemented opcode, PC is restored to that opcode.
-    pub fn step(&mut self, bus: &mut dyn SpcBus) -> Result<u8, Unimplemented> {
+    /// Every opcode is implemented, so this cannot fail.
+    pub fn step(&mut self, bus: &mut dyn SpcBus) -> u8 {
         if self.halted {
-            return Ok(HALT_CYCLES);
+            return HALT_CYCLES;
         }
-        let address = self.pc;
         let opcode = self.fetch(bus);
-        let cycles = match opcode {
+        match opcode {
             0x00 => 2, // NOP
 
             // Register moves
@@ -534,13 +530,9 @@ impl Spc700 {
                 .or_else(|| self.control_family(bus, opcode))
             {
                 Some(cycles) => cycles,
-                None => {
-                    self.pc = address;
-                    return Err(Unimplemented { opcode, address });
-                }
+                None => unreachable!("every SPC700 opcode is handled by a family"),
             },
-        };
-        Ok(cycles)
+        }
     }
 }
 
@@ -602,7 +594,6 @@ mod tests {
         ram.put(0x0200, code);
         cpu.pc = 0x0200;
         cpu.step(ram)
-            .expect("opcode should be implemented in this slice")
     }
 
     /// Like `run`, but through a `ReadLog`, which the caller gets back.
@@ -613,8 +604,7 @@ mod tests {
         };
         bus.ram.put(0x0200, code);
         cpu.pc = 0x0200;
-        cpu.step(&mut bus)
-            .expect("opcode should be implemented in this slice");
+        cpu.step(&mut bus);
         bus
     }
 
@@ -625,7 +615,8 @@ mod tests {
             let mut ram = FlatRam::zeroed();
             ram.put(0x0200, &[opcode, 0x00, 0x00]);
             cpu.pc = 0x0200;
-            assert!(cpu.step(&mut ram).is_ok(), "opcode ${opcode:02X}");
+            // Panics through `unreachable!` if any opcode is missing.
+            cpu.step(&mut ram);
         }
     }
 
@@ -875,11 +866,11 @@ mod tests {
     fn sleep_halts_the_core_and_later_steps_only_cost_time() {
         let mut cpu = Spc700::default();
         let mut ram = FlatRam::zeroed();
-        assert_eq!(run(&mut cpu, &mut ram, &[0xEF]), HALT_CYCLES);
+        assert_eq!(run(&mut cpu, &mut ram, &[0xEF]), SLEEP_CYCLES);
         assert!(cpu.halted);
         let (pc, a) = (cpu.pc, cpu.a);
         ram.put(pc, &[0xE8, 0x55]); // MOV A,#$55: must not run
-        assert_eq!(cpu.step(&mut ram), Ok(HALT_CYCLES));
+        assert_eq!(cpu.step(&mut ram), HALT_CYCLES);
         assert_eq!((cpu.pc, cpu.a), (pc, a));
     }
 

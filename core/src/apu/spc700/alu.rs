@@ -4,7 +4,7 @@
 //!
 //! `Spc700::step` in `spc700.rs` matches the A2a opcodes itself and sends
 //! every other opcode to `alu_family`. An opcode outside this file gets None,
-//! and `step` reports it as unimplemented.
+//! and `step` passes it on to `control_family`.
 //!
 //! ASSUMPTIONS (also listed in RUST-NOTES.md):
 //! - DAA and DAS use the common BCD-adjust steps. The reference gives flags only.
@@ -590,7 +590,7 @@ mod tests {
     fn run(cpu: &mut Spc700, ram: &mut FlatRam, code: &[u8]) -> u8 {
         ram.put(0x0200, code);
         cpu.pc = 0x0200;
-        cpu.step(ram).expect("opcode should be implemented")
+        cpu.step(ram)
     }
 
     #[test]
