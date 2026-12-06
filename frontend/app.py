@@ -1,9 +1,15 @@
 """Desktop entry point: one window, one audio device, one frame loop.
 
 Each iteration runs one frame in the core, sends the framebuffer to the window,
-and sends the frame's audio to the device. Frames are paced against the wall
-clock at the SNES frame rate. Escape or closing the window ends the loop.
-This is the only module that joins the SDL frontend to the core.
+and sends the frame's audio to the device. Pacing has two modes:
+
+- With audio on, the sound device is the clock. A frame runs only while the
+  device queue holds less than AUDIO_TARGET_MS of sound, so a slow frame cannot
+  empty the queue.
+- With audio off, frames are paced against the wall clock at the SNES frame rate.
+
+Escape or closing the window ends the loop. This is the only module that joins
+the SDL frontend to the core.
 """
 
 from __future__ import annotations
@@ -16,9 +22,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import sdl2
-import sdnes
 
-from frontend.audio import AudioOut
+import sdnes
+from frontend.audio import BYTES_PER_FRAME, SAMPLE_RATE, AudioOut
 from frontend.convert import planar_to_interleaved
 from frontend.display import Display
 from frontend.headless import FRAME_CLOCKS, HeadlessRunner
@@ -26,6 +32,9 @@ from frontend.headless import FRAME_CLOCKS, HeadlessRunner
 MASTER_CLOCK_HZ = 21_477_272  # ASSUMPTION: NTSC master clock; not yet checked against a second source
 FRAME_SECONDS = FRAME_CLOCKS / MASTER_CLOCK_HZ  # about 0.01664 s, about 60.1 Hz
 MAX_LAG_SECONDS = 0.1  # if this far behind, restart the pacing clock rather than catch up
+AUDIO_TARGET_MS = 60  # ASSUMPTION: chosen by hand; tune after play tests
+AUDIO_TARGET_BYTES = SAMPLE_RATE * BYTES_PER_FRAME * AUDIO_TARGET_MS // 1000  # 7680 bytes
+AUDIO_WAIT_SECONDS = 0.002  # how long to wait before rechecking a full queue
 
 
 def _quit_requested() -> bool:
@@ -40,6 +49,25 @@ def _quit_requested() -> bool:
     return quit_requested
 
 
+def audio_is_full(queued_bytes: int, target_bytes: int = AUDIO_TARGET_BYTES) -> bool:
+    """True when the device already holds the target amount of sound.
+
+    The loop waits instead of running a frame while this is True.
+    """
+    return queued_bytes >= target_bytes
+
+
+def _wait_for_next_frame(deadline: float) -> float:
+    """Sleeps until the next wall-clock frame deadline. Returns that deadline."""
+    deadline += FRAME_SECONDS
+    now = time.perf_counter()
+    if deadline > now:
+        time.sleep(deadline - now)
+    elif now - deadline > MAX_LAG_SECONDS:
+        deadline = now
+    return deadline
+
+
 def run_session(
     machine: sdnes.Machine,
     *,
@@ -49,8 +77,9 @@ def run_session(
 ) -> int:
     """Runs frames into a window (and an audio device) until done. Returns frames run.
 
-    frames=None runs until the window is closed. The core's audio queue is drained
-    every frame even when audio is disabled, so it cannot fill up.
+    frames=None runs until the window is closed. With audio on, frames wait while
+    the device queue is full. With audio off, the core's audio queue is still
+    drained every frame so it cannot fill up.
     """
     runner = HeadlessRunner(machine)
     frames_run = 0
@@ -65,18 +94,17 @@ def run_session(
         while frames is None or frames_run < frames:
             if _quit_requested():
                 break
+            if audio is not None and audio_is_full(audio.queued_bytes()):
+                time.sleep(AUDIO_WAIT_SECONDS)
+                continue
             runner.run_frame()
             display.present(machine.get_framebuffer())
             planar = machine.get_audio()
             if audio is not None:
                 audio.queue(planar_to_interleaved(planar))
             frames_run += 1
-            deadline += FRAME_SECONDS
-            now = time.perf_counter()
-            if deadline > now:
-                time.sleep(deadline - now)
-            elif now - deadline > MAX_LAG_SECONDS:
-                deadline = now
+            if audio is None:
+                deadline = _wait_for_next_frame(deadline)
     return frames_run
 
 
@@ -96,7 +124,6 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--frames must be 0 or more")
     if args.scale < 1:
         parser.error("--scale must be 1 or more")
-
     rom = args.rom.read_bytes() if args.rom else None
     print(f"SuperDuperNES core {sdnes.__version__}; ROM bytes: {len(rom) if rom else 0}")
     machine = sdnes.Machine(rom)

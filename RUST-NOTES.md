@@ -873,3 +873,17 @@ ASSUMPTION list for 3e:
 - DBR is updated only when C reaches $FFFF.
 - Interrupts can be taken between bytes, because the opcode re-executes.
 - MVN and MVP leave P unchanged.
+
+## Debug: PPU register view and queue-level audio pacing
+
+- `Ppu::register(addr)` returns the last value written to a write-only register ($2100–$2133). `Ppu::scroll_values()` returns the eight scroll values. Both read state only. Exposed as `Machine.ppu_registers()`.
+- Tests: `register_view_reports_write_only_registers_only`, `scroll_view_reports_combined_values`, `tests/test_ppu_registers.py`.
+- With audio on, the app runs a frame only while the device queue holds less than 60 ms of sound (7680 bytes). With audio off, frames are paced on the wall clock.
+- Tests: `tests/test_pacing.py` (five tests). Not yet checked in a play session.
+- Register reading at frame 400 (Super Mario World title screen): TM $15, TS $02, BGMODE $09, CGWSEL $12, CGADSUB $20, COLDATA $33. Bit meanings used for this reading are from memory.
+- Counts: 444 Rust, 116 pytest.
+
+ASSUMPTION:
+- AUDIO_TARGET_MS = 60 is chosen by hand; tune after play tests.
+- AUDIO_WAIT_SECONDS = 0.002 is a polling interval chosen by hand.
+- CGWSEL, CGADSUB and COLDATA bit meanings (see above).

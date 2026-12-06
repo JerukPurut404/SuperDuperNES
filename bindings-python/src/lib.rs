@@ -31,6 +31,26 @@ fn parse_event_kind(obj: &Bound<'_, PyAny>) -> PyResult<EventKind> {
         .ok_or_else(|| PyValueError::new_err(format!("unknown event kind {number}")))
 }
 
+/// PPU registers reported by `ppu_registers()`.
+const PPU_REGISTER_LIST: &[(&str, u16)] = &[
+    ("INIDISP", 0x2100),
+    ("OBJSEL", 0x2101),
+    ("BGMODE", 0x2105),
+    ("MOSAIC", 0x2106),
+    ("BG1SC", 0x2107),
+    ("BG2SC", 0x2108),
+    ("BG3SC", 0x2109),
+    ("BG4SC", 0x210A),
+    ("BG12NBA", 0x210B),
+    ("BG34NBA", 0x210C),
+    ("TM", 0x212C),
+    ("TS", 0x212D),
+    ("CGWSEL", 0x2130),
+    ("CGADSUB", 0x2131),
+    ("COLDATA", 0x2132),
+    ("SETINI", 0x2133),
+];
+
 #[pyclass(name = "Machine")]
 pub struct PyMachine {
     inner: Machine,
@@ -194,6 +214,17 @@ impl PyMachine {
         PyBytes::new_bound(py, self.inner.bus.ppu.oam())
     }
 
+    /// PPU registers for debugging, as a dict. Read-only: no state changes.
+    /// Keys are register names ($2100-$2133) and "scroll" (BG1HOFS to BG4VOFS).
+    fn ppu_registers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let ppu = &self.inner.bus.ppu;
+        let d = PyDict::new_bound(py);
+        for &(name, addr) in PPU_REGISTER_LIST {
+            d.set_item(name, ppu.register(addr))?;
+        }
+        d.set_item("scroll", ppu.scroll_values().to_vec())?;
+        Ok(d)
+    }
     /// The last rendered picture: 256 x 224 BGR555 words, little-endian.
     /// Rows past the drawn lines stay black.
     fn get_framebuffer<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {

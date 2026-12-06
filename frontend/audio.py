@@ -4,6 +4,7 @@ The core's planar blocks go through frontend.convert.planar_to_interleaved and
 then into SDL's queue. The queue is capped at MAX_QUEUED_MS. A block that would
 push the queue past the cap is dropped and counted, so latency cannot grow
 without bound when the emulator produces audio faster than the device drains it.
+The app reads queued_bytes() to decide when to run the next frame.
 """
 
 from __future__ import annotations
@@ -42,6 +43,12 @@ class AudioOut:
             self.close()
             raise RuntimeError(f"SDL audio device failed: {err}")
         sdl2.SDL_PauseAudioDevice(self.device, 0)
+
+    def queued_bytes(self) -> int:
+        """Bytes waiting in the device queue. The app paces frames with this."""
+        if not self.device:
+            return 0
+        return sdl2.SDL_GetQueuedAudioSize(self.device)
 
     def queue(self, interleaved: bytes) -> bool:
         if not interleaved:

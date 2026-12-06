@@ -186,6 +186,21 @@ impl Ppu {
         self.oam.as_slice()
     }
 
+    /// Last value written to a write-only register ($2100-$2133), for
+    /// inspection. None outside that range. Does not change state.
+    pub fn register(&self, addr: u16) -> Option<u8> {
+        if (REG_FIRST..=WRITE_REG_LAST).contains(&addr) {
+            Some(self.reg(addr))
+        } else {
+            None
+        }
+    }
+
+    /// The eight scroll values, BG1HOFS to BG4VOFS, in register order.
+    pub fn scroll_values(&self) -> [u16; SCROLL_REGS] {
+        self.scroll
+    }
+
     pub fn vram_address(&self) -> u16 {
         self.vram_addr
     }
@@ -571,5 +586,28 @@ mod tests {
             Err(_) => panic!("saved PPU state should parse"),
         };
         assert_eq!(loaded, p);
+    }
+}
+
+#[cfg(test)]
+mod register_view_tests {
+    use super::*;
+
+    #[test]
+    fn register_view_reports_write_only_registers_only() {
+        let mut p = Ppu::default();
+        assert_eq!(p.register(INIDISP), Some(0x80));
+        p.write(0x212C, 0x11);
+        assert_eq!(p.register(0x212C), Some(0x11));
+        assert_eq!(p.register(0x2134), None);
+        assert_eq!(p.register(0x2137), None);
+    }
+
+    #[test]
+    fn scroll_view_reports_combined_values() {
+        let mut p = Ppu::default();
+        p.write(BG1HOFS, 0x34);
+        p.write(BG1HOFS, 0x01);
+        assert_eq!(p.scroll_values()[0], 0x134);
     }
 }
