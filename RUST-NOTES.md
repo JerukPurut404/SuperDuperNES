@@ -857,3 +857,19 @@ ASSUMPTION list:
 - `run_until` may overshoot by up to 100 master clocks per frame (same bound as `test_headless.py`).
 
 Verification at this commit: 435 Rust, 109 pytest. The pysdl2 import emits one `UserWarning` naming the SDL binaries loaded (pysdl2-dll 2.32.10). It is harmless.
+
+## 3e: block moves (MVN $54, MVP $44)
+
+- Each execution moves one byte. C holds the byte count minus one. PC stays on the opcode until C reaches $FFFF, so an interrupt can land between two bytes.
+- X and Y step within their bank. In 8-bit index mode they wrap inside one byte, because `set_x` and `set_y` drop the high byte.
+- DBR takes the destination bank only when the move finishes.
+- Flags are not changed. ASSUMPTION until the table rows are checked.
+- Tests: 7 unit tests in `block.rs`, and one binding test in `tests/test_block_move.py` that runs a synthetic ROM through `step()`.
+- Not yet verified against the W65C816S table.
+
+ASSUMPTION list for 3e:
+- Operand order: `54 dst src`, from memory.
+- Cost: 7 cycles per byte (opcode fetch, two operand fetches, one read, one write, two internal cycles).
+- DBR is updated only when C reaches $FFFF.
+- Interrupts can be taken between bytes, because the opcode re-executes.
+- MVN and MVP leave P unchanged.

@@ -10,6 +10,7 @@
 //! Timing assumptions are marked `ASSUMPTION` in code. `grep -rn ASSUMPTION core/src`
 //! lists every one.
 
+pub mod block;
 pub mod flow;
 pub mod interrupt;
 pub mod logic;
@@ -201,16 +202,18 @@ impl Machine {
             0xF0 => self.branch_8(self.cpu.regs.flag_z),  // BEQ
 
             // Jumps and subroutines (flow.rs)
-            0x4C => self.jmp_absolute(),         // JMP addr
-            0x6C => self.jmp_indirect(),         // JMP (addr)
-            0x7C => self.jmp_indexed_indirect(), // JMP (addr,X)
-            0x5C => self.jmp_long(),             // JML addr
-            0xDC => self.jml_indirect(),         // JML [addr]
-            0x20 => self.jsr_absolute(),         // JSR addr
-            0xFC => self.jsr_indexed_indirect(), // JSR (addr,X)
-            0x22 => self.jsl(),                  // JSL
-            0x60 => self.rts(),                  // RTS
-            0x6B => self.rtl(),                  // RTL
+            0x4C => self.jmp_absolute(),             // JMP addr
+            0x6C => self.jmp_indirect(),             // JMP (addr)
+            0x7C => self.jmp_indexed_indirect(),     // JMP (addr,X)
+            0x5C => self.jmp_long(),                 // JML addr
+            0xDC => self.jml_indirect(),             // JML [addr]
+            0x20 => self.jsr_absolute(),             // JSR addr
+            0xFC => self.jsr_indexed_indirect(),     // JSR (addr,X)
+            0x22 => self.jsl(),                      // JSL
+            0x60 => self.rts(),                      // RTS
+            0x6B => self.rtl(),                      // RTL
+            0x54 => self.block_move(address, true),  // MVN
+            0x44 => self.block_move(address, false), // MVP
 
             // Stack (stack.rs)
             0x48 => self.push_a(),          // PHA
