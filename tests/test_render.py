@@ -69,6 +69,7 @@ def test_bg1_tile_from_vram_reaches_the_framebuffer():
     for _ in range(8):  # tile 0, plane 0 all ones: colour index 1 everywhere
         m.write(0x2118, 0xFF)
         m.write(0x2119, 0x00)
+    m.write(0x212C, 0x01)  # TM: BG1 on the main screen (spec correction, see RUST-NOTES)
     m.write(0x2107, 0x00)  # BG1 map at VRAM byte 0, 32 x 32 tiles
     m.write(0x210B, 0x01)  # BG1 characters at nibble 1, byte $2000
     m.write(0x2121, 1)  # CGRAM colour 1: pure red

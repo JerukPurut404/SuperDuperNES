@@ -49,6 +49,13 @@ const PPU_REGISTER_LIST: &[(&str, u16)] = &[
     ("CGADSUB", 0x2131),
     ("COLDATA", 0x2132),
     ("SETINI", 0x2133),
+    ("WOBJSEL", 0x2125),
+    ("WH0", 0x2126),
+    ("WH1", 0x2127),
+    ("WH2", 0x2128),
+    ("WH3", 0x2129),
+    ("WBGLOG", 0x212A),
+    ("WOBJLOG", 0x212B),
 ];
 
 #[pyclass(name = "Machine")]

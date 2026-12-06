@@ -3,7 +3,9 @@
 //! Scope: BG mode 1 on three layers, 8x8 and 16x16 tiles, per-tile flips and
 //! priority, the BG3-on-top bit, INIDISP brightness, and forced blank. Other
 //! modes draw the backdrop only until later milestones add them. Sprites,
-//! windows, mosaic, mode 7, and colour math are not modelled.
+//! windows, mosaic, mode 7, and colour math are not modelled. TM main-screen
+//! BG enables are respected; TS/sub-screen rendering is deferred with colour
+//! math.
 //!
 //! A line is drawn when its scanline-start event fires, from register and VRAM
 //! state at that moment, so writes made partway through a line show on the next
@@ -22,6 +24,9 @@ const BG2SC: u16 = 0x2108;
 const BG3SC: u16 = 0x2109;
 const BG12NBA: u16 = 0x210B;
 const BG34NBA: u16 = 0x210C;
+
+/// In mode 1, TM bits 0-2 enable BG1-BG3 on the main screen.
+const MAIN_SCREEN_ENABLE: u16 = 0x212C;
 
 /// BGMODE bit 3 puts BG3 in front in mode 1. ASSUMPTION.
 const BGMODE_BG3_TOP: u8 = 0x08;
@@ -197,6 +202,7 @@ impl Ppu {
         debug_assert!(line < FB_HEIGHT, "line {line} is off screen");
         let inidisp = self.reg(INIDISP);
         let bgmode = self.reg(BGMODE);
+        let main_screen_enable = self.reg(MAIN_SCREEN_ENABLE);
         let brightness = inidisp & 0x0F;
         let backdrop = scaled(cgram_word(&self.cgram, 0), brightness);
         let layers = self.mode1_layers();
@@ -223,9 +229,21 @@ impl Ppu {
         }
         for x in 0..FB_WIDTH {
             let samples = [
-                layers[0].sample(vram, x, line),
-                layers[1].sample(vram, x, line),
-                layers[2].sample(vram, x, line),
+                if (main_screen_enable & 0x01) != 0 {
+                    layers[0].sample(vram, x, line)
+                } else {
+                    None
+                },
+                if (main_screen_enable & 0x02) != 0 {
+                    layers[1].sample(vram, x, line)
+                } else {
+                    None
+                },
+                if (main_screen_enable & 0x04) != 0 {
+                    layers[2].sample(vram, x, line)
+                } else {
+                    None
+                },
             ];
             // The first layer in front order that has an opaque pixel of the
             // matching priority wins.
@@ -312,6 +330,7 @@ mod tests {
     fn mode1(p: &mut Ppu) {
         p.write(INIDISP, 0x0F);
         p.write(BGMODE, 0x01);
+        p.write(MAIN_SCREEN_ENABLE, 0x07);
     }
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
@@ -327,6 +346,35 @@ mod tests {
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x7C00);
         assert_eq!(pixel(&p, 255, 0), 0x7C00);
+    }
+
+    #[test]
+    fn tm_selects_which_background_layers_are_drawn() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        set_colour(&mut p, 17, 0x03E0);
+
+        p.write(BG1SC, 0x00);
+        p.write(BG2SC, 0x04);
+        p.write(BG12NBA, 0x31);
+        poke_words(&mut p, 0x0000, &[0x0001]);
+        poke_words(&mut p, 0x0800, &[0x0401]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        poke_words(&mut p, 0x6000 + 32, &solid_4bpp(1));
+
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+
+        p.write(MAIN_SCREEN_ENABLE, 0x02);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x03E0);
+
+        p.write(MAIN_SCREEN_ENABLE, 0x00);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x7C00);
     }
 
     #[test]
@@ -426,6 +474,10 @@ mod tests {
         p.write(BG34NBA, 0x02);
         poke_words(&mut p, 0x0800, &[0x2001 | (1 << 10)]);
         poke_words(&mut p, 0x4000 + 16, &[0x00FFu16; 8]);
+        p.write(MAIN_SCREEN_ENABLE, 0x03);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+        p.write(MAIN_SCREEN_ENABLE, 0x07);
         p.render_line(0);
         // High-priority BG3 is in front of high-priority BG1.
         assert_eq!(pixel(&p, 0, 0), 0x03E0);

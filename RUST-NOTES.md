@@ -887,3 +887,15 @@ ASSUMPTION:
 - AUDIO_TARGET_MS = 60 is chosen by hand; tune after play tests.
 - AUDIO_WAIT_SECONDS = 0.002 is a polling interval chosen by hand.
 - CGWSEL, CGADSUB and COLDATA bit meanings (see above).
+
+## 7c follow-up: TM gating, window register view, play test
+
+- Mode 1 draws BG1, BG2 and BG3 on the main screen only when their TM bits (0-2) are set. TS is not drawn; subscreen composition belongs to colour math.
+- Spec correction: `test_bg1_tile_from_vram_reaches_the_framebuffer` now writes TM=$01 before expecting BG1 pixels. The supplied register reference says TM bit 0 enables BG1 on the main screen (0 = disabled), so the test had relied on BG1 drawing with TM=0. The expected pixel is unchanged.
+- Rust mode-1 tests set TM=$07 in their setup. `tm_selects_which_background_layers_are_drawn` covers BG1, BG2 and the backdrop.
+- `ppu_registers()` also reports WOBJSEL, WH0-WH3, WBGLOG and WOBJLOG for the colour-math diagnosis.
+- Play test (one session, user report): with the 60 ms queue-level pacing, the audio glitches are gone.
+- Known gap: colour math (CGWSEL, CGADSUB, COLDATA) is not implemented. The sky is black because of that. The clouds and rocks are probably BG2 pixels on the subscreen, which the renderer no longer draws on the main screen.
+
+ASSUMPTION:
+- AUDIO_TARGET_MS = 60 is still hand-picked; keep it until a longer session confirms it.
