@@ -4,8 +4,10 @@
 //! which pixels reach them. Only the math window is modelled. The BG/OBJ
 //! window masks (W12SEL, W34SEL, WOBJSEL bits 3-0, TMW, TSW) are not.
 //!
-//! ASSUMPTION: a window area value of 3 is treated as outside. The reference
-//! gives 2 as outside and does not list 3.
+//! Window selector bits (WOBJSEL, W12SEL, W34SEL): bit 1 enables the window
+//! and bit 0 inverts it. So 0 and 1 disable it, 2 is inside, 3 is outside.
+//! ASSUMPTION: this bit layout comes from the register documentation as
+//! corrected by the user. A second source is still open.
 //! ASSUMPTION: when CGWSEL bit 1 is clear, the fixed colour counts as an
 //! opaque subscreen pixel and may be halved. When bit 1 is set and no
 //! subscreen layer is opaque, it is not halved. Both rules follow the
@@ -56,13 +58,13 @@ pub fn half_applies(
 }
 
 /// One window area: None when disabled, otherwise whether x is inside the
-/// area. Mode values: 0 disabled, 1 inside, 2 or 3 outside.
+/// area. `mode` is the 2-bit selector: bit 1 enables, bit 0 inverts.
 fn area(x: usize, left: u8, right: u8, mode: u8) -> Option<bool> {
     let inside = (usize::from(left)..=usize::from(right)).contains(&x);
     match mode & 0x03 {
-        0 => None,
-        1 => Some(inside),
-        _ => Some(!inside),
+        2 => Some(inside),
+        3 => Some(!inside),
+        _ => None,
     }
 }
 
@@ -177,28 +179,34 @@ mod tests {
     }
 
     #[test]
-    fn math_window_area_follows_wobjsel_bits_5_and_4() {
-        // WOBJSEL $23: window 1 is outside for math. WH0 62, WH1 194.
+    fn math_window_area_follows_the_selector_bits() {
+        // WH0 62, WH1 194. Bits 5-4 = 10 is inside, 11 is outside, and
+        // 0x or 01 disables the window.
         let wh = [62, 194, 0, 0];
-        assert!(in_math_window(10, wh, 0x23, 0));
-        assert!(!in_math_window(100, wh, 0x23, 0));
-        assert!(in_math_window(200, wh, 0x23, 0));
-        // Window 1 inside (value 1) is the opposite.
-        assert!(in_math_window(100, wh, 0x13, 0));
-        // Both areas disabled: the window is empty.
+        // $23: window 1 inside, so math applies between the edges.
+        assert!(in_math_window(100, wh, 0x23, 0));
+        assert!(!in_math_window(10, wh, 0x23, 0));
+        assert!(!in_math_window(200, wh, 0x23, 0));
+        // $33: window 1 outside, the opposite.
+        assert!(in_math_window(10, wh, 0x33, 0));
+        assert!(!in_math_window(100, wh, 0x33, 0));
+        // $13: enable bit clear, so the window is disabled and the area empty.
+        assert!(!in_math_window(100, wh, 0x13, 0));
+        // $00: both windows disabled.
         assert!(!in_math_window(100, wh, 0x00, 0));
     }
 
     #[test]
     fn two_windows_combine_with_wobjlog() {
         // Window 1 inside [0, 100], window 2 inside [50, 150].
+        // $A0: both windows inside.
         let wh = [0, 100, 50, 150];
-        let at_25 = |logic| in_math_window(25, wh, 0x50, logic);
+        let at_25 = |logic| in_math_window(25, wh, 0xA0, logic);
         assert!(at_25(0x00)); // OR
         assert!(!at_25(0x04)); // AND
         assert!(at_25(0x08)); // XOR
         assert!(!at_25(0x0C)); // XNOR
-        let at_75 = |logic| in_math_window(75, wh, 0x50, logic);
+        let at_75 = |logic| in_math_window(75, wh, 0xA0, logic);
         assert!(at_75(0x00));
         assert!(at_75(0x04));
         assert!(!at_75(0x08));

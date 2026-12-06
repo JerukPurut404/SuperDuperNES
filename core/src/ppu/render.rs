@@ -100,7 +100,7 @@ impl Layer {
         // Each 32x32 screen is 0x800 bytes. The screen to the right follows at
         // +0x800, the screen below at +0x1000.
         let map_base =
-            (usize::from(self.screen & 0xFC) << 9) + (tile_x / 32) * 0x800 + (tile_y / 32) * 0x1000;
+            (usize::from(self.screen & 0xFC) << 9) + ((tile_y / 32) * maps_x + tile_x / 32) * 0x800;
         let entry = vram_word(vram, map_base + (tile_y % 32) * 64 + (tile_x % 32) * 2);
 
         let mut fx = px % tile_size;
@@ -617,6 +617,25 @@ mod tests {
     }
 
     #[test]
+    fn tall_map_puts_the_second_row_at_0x800() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        p.write(BG12NBA, 0x01);
+        p.write(BG1SC, 0x02); // base $0000, 32 tiles wide, 64 tiles tall
+                              // Opaque entry in the lower screen: tile row 32, column 0. In a
+                              // 32x64 map the lower screen follows at +$0800.
+        poke_words(&mut p, 0x0800, &[0x0001]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        // Vertical scroll of 256 lines: line 0 reads tile row 32.
+        p.write(0x210E, 0x00); // BG1VOFS low
+        p.write(0x210E, 0x01); // BG1VOFS high
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+    }
+
+    #[test]
     fn vram_and_oam_writes_need_vblank_or_forced_blank() {
         let mut p = Ppu::default();
         // Power-on is forced blank, so this write lands.
@@ -674,12 +693,12 @@ mod tests {
         p.write(COLDATA, 0x33); // fixed colour: red 19
         p.write(colour::CGADSUB, 0x20); // math on the backdrop
         p.write(colour::CGWSEL, 0x12); // math inside the math window only
-        p.write(colour::WOBJSEL, 0x23); // window 1 outside, so math at the edges
+        p.write(colour::WOBJSEL, 0x23); // window 1 inside, so math inside the window
         p.write(colour::WH0, 62);
         p.write(colour::WH1, 194);
         p.render_line(0);
-        assert_eq!(pixel(&p, 10, 0), 19);
-        assert_eq!(pixel(&p, 128, 0), 0);
+        assert_eq!(pixel(&p, 10, 0), 0);
+        assert_eq!(pixel(&p, 128, 0), 19);
     }
 
     #[test]

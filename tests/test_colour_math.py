@@ -1,7 +1,9 @@
-"""Colour math through the bindings: the fixed colour appears only inside the
-math window, as in the Super Mario World title-screen register values. Needs the
-extension; fails loudly if it is missing."""
+"""Colour math through the bindings: with the title-screen register values, the
+fixed colour appears only inside the math window (window 1 inside, $23). Needs
+the extension; fails loudly if it is missing."""
+
 import numpy as np
+
 from sdnes import Machine
 
 LINE_CLOCKS = 1364
@@ -20,7 +22,7 @@ def screen(m: Machine) -> np.ndarray:
     return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 256)
 
 
-def test_fixed_colour_shows_only_at_the_window_edges():
+def test_fixed_colour_shows_only_inside_the_window():
     m = Machine(make_rom())
     m.start_video()
     m.write(0x2100, 0x0F)  # INIDISP: screen on, full brightness
@@ -28,11 +30,11 @@ def test_fixed_colour_shows_only_at_the_window_edges():
     m.write(0x2132, 0x33)  # COLDATA: red 19
     m.write(0x2131, 0x20)  # CGADSUB: colour math on the backdrop
     m.write(0x2130, 0x12)  # CGWSEL: math only inside the math window
-    m.write(0x2125, 0x23)  # WOBJSEL: window 1 is outside, for math
+    m.write(0x2125, 0x23)  # WOBJSEL: window 1 inside, for math
     m.write(0x2126, 62)  # WH0
     m.write(0x2127, 194)  # WH1
     m.run_until(m.clock() + FRAME_CLOCKS)
     row = screen(m)[0]
-    assert row[10] == 19
-    assert row[250] == 19
-    assert row[128] == 0
+    assert row[10] == 0
+    assert row[250] == 0
+    assert row[128] == 19
