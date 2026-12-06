@@ -1,95 +1,154 @@
 # SuperDuperNES
 
-A from-scratch SNES emulator: a deterministic Rust core, a PyO3 binding layer, and
-a Python desktop frontend. Original implementation, written against hardware
-documentation and test behavior. No code copied from other emulators.
+A from-scratch SNES emulator with a deterministic Rust core, a PyO3 binding
+layer, and a Python desktop frontend.
+
+It is an original implementation written against hardware documentation and
+test behaviour. No code is copied from other emulators, and no ROM is included
+in this repository. Users supply their own legally obtained ROM files.
+
+## Progress
+
+**Overall:** `██████████████░░░░░░` **approximately 70%**
+
+This is a rough feature-weighted estimate, not a game-compatibility score.
+
+| Area | Progress | Status |
+|---|---:|---|
+| Core foundation | 100% | Workspace, scheduler, deterministic state, save-state container |
+| 65C816 CPU | 90% | Extensive opcode coverage; MVN/MVP are the next known gap |
+| Bus, DMA and HDMA | 100% | LoROM, WRAM, mirrors, DMA, HDMA and cartridge SRAM |
+| PPU | 35% | Registers, VRAM/CGRAM/OAM access and a background mode 1 renderer |
+| APU | 95% | All 256 SPC700 opcodes, IPL ROM, S-DSP voices, BRR, envelope and echo |
+| Desktop frontend | 60% | SDL display, SDL audio and frame loop; input and saves still pending |
+| Android | 0% | Planned after the desktop frontend is usable |
+
+Current verified snapshot, as of F1 commit `4089963`:
+
+- **435 Rust tests passing**
+- **109 pytest tests passing**
+- The repository builds and tests without any ROM present.
+- Super Mario World produces boot audio and uploads VRAM/CGRAM data.
+- It currently stops on MVN (`$54`) around frame 305.
+- Its framebuffer is currently black; that is under investigation.
 
 ## Layout
 
 | Path | Language | Role |
 |---|---|---|
-| `core/` (crate `sdnes-core`) | Rust | Emulator. No platform dependencies. |
-| `bindings-python/` (crate `sdnes-bindings-python`) | Rust | PyO3 wrapper; produces the `sdnes` module. |
-| `frontend/` | Python | Application, display, audio, UI, rewind. |
-| `desktop_platform/` | Python | Files, input mapping. |
-| `tests/` | Python | pytest suites that call the core through the bindings. |
+| `core/` (crate `sdnes-core`) | Rust | Emulator core. No platform dependencies. |
+| `bindings-python/` (crate `sdnes-bindings-python`) | Rust | PyO3 wrapper producing the `sdnes` Python module. |
+| `frontend/` | Python | Application, display, audio, input handling, UI and rewind. |
+| `desktop_platform/` | Python | Desktop file handling and input definitions. |
+| `tests/` | Python | pytest suites exercising the Rust core through the bindings. |
+| `RUST-NOTES.md` | Markdown | Implementation notes and the list of unverified assumptions. |
 
 ## Architecture rules
 
-- **Core is pure.** No filesystem, threads, clocks, or printing in emulation code.
-  The same crate will later build as a cdylib for Android.
-- **State is data.** Machine state is plain numbers plus fixed or growable byte
-  storage. No object graphs, no hidden state, no interior mutability.
-- **Save states** are a magic header, a version, and length-prefixed chunks
-  (`CPU `, `BUS `, `SCHD`). Output is deterministic, so saving twice gives identical bytes.
-- **Time** is counted in master-clock cycles (21.477272 MHz). Events live in a
-  min-heap ordered by (time, sequence), so same-time events fire in insertion order.
-- **Bus** is LoROM first, with 128 KB WRAM, mirrors, configurable open bus, and
-  per-region access costs charged to the clock.
+- **The core is pure.** Emulation code uses no filesystem, threads, wall-clock
+  time, printing or platform APIs.
+- **State is data.** Machine state consists of plain numbers and byte storage:
+  no object graphs, hidden state or interior mutability.
+- **Deterministic scheduling.** Events are ordered by absolute master-clock
+  time and insertion sequence.
+- **Save states are versioned data.** They use the `SDNESv01` magic,
+  `STATE_VERSION` 17, and length-prefixed chunks:
+  `CPU `, `BUS `, `SREG`, `DMA `, `PPU `, `APU ` and `SCHD`.
+- **Python is the frontend boundary.** The desktop application talks to the
+  core only through the PyO3 `sdnes.Machine` API.
+- **Android remains possible.** The public core API uses plain values and byte
+  buffers, so it can later be exposed through a cdylib, UniFFI or a JNI shim.
 
-## Status: Milestone 1
+## What works
 
-- [x] Workspace skeleton (Rust core and bindings, Python frontend and platform, tests)
-- [x] 65C816 register model: A/B/C, X/Y, DB, DP, SP, PB, PC, all flags, E-mode rules
-- [x] LoROM bus: WRAM mirrors, full 128 KB WRAM, ROM windows, header stripping, open bus, access costs
-- [x] Scheduler with deterministic tie-breaking
-- [x] Save-state container and round trip
-- [ ] Addressing modes (milestone 2)
-- [ ] ADC/SBC binary and decimal (milestone 2)
-- [ ] Opcode families: load/store, INC/DEC, transfers, stack, branches, JMP/JSR/RTS (milestone 3)
-- [ ] Per-access event dispatch, DMA, IRQ/NMI (after Decision 1 below)
-- [ ] PPU, APU, joypad registers
+- [x] Rust workspace with `sdnes-core` and PyO3 bindings
+- [x] 65C816 registers, addressing modes, flags and interrupts
+- [x] LoROM bus, 128 KB WRAM, mirrors and cartridge SRAM
+- [x] Deterministic event scheduler
+- [x] General DMA and HDMA
+- [x] Versioned, transactional save states
+- [x] PPU registers and VRAM/CGRAM/OAM ports
+- [x] Background mode 1 rendering into a 256×224 BGR555 framebuffer
+- [x] SPC700 CPU with all 256 opcodes implemented
+- [x] Original IPL boot ROM behaviour
+- [x] S-DSP voices, BRR decoding, envelopes, noise, pitch and echo
+- [x] SDL2 display output
+- [x] SDL2 queued audio output at 32 kHz stereo
+- [x] Wall-clock-paced desktop frame loop
+
+## Known gaps
+
+- [ ] MVN and MVP block-move instructions
+- [ ] Diagnose the black framebuffer in Super Mario World
+- [ ] Sprites and OAM rendering
+- [ ] PPU modes 0 and 2–7
+- [ ] Windows, mosaic, colour math and offset-per-tile effects
+- [ ] Keyboard/controller input mapping
+- [ ] Save-state hotkeys and persistent SRAM files
+- [ ] Rewind and frontend UI
+- [ ] Multiply/divide register timing and result behaviour
+- [ ] Android build and frontend
 
 ## Build and test
 
-Requirements: Rust (stable), Python 3.10+, and a virtual environment.
+Requirements:
+
+- Rust stable
+- Python 3.10 or newer
+- A Python virtual environment
 
 ```bash
-# Rust
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p sdnes-core          # not `cargo test --workspace`; see note below
+python3 -m venv .venv
+source .venv/bin/activate       # Windows: .venv\Scripts\activate
 
-# Python extension and tests
-python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install maturin pytest numpy
-maturin develop
-pytest
+python -m pip install 'maturin>=1.5,<2' pytest numpy
+python -m pip install 'pysdl2>=0.9.16' 'pysdl2-dll>=2.28'
 
-# Run (ROM optional; you supply your own)
-python -m frontend.app path/to/game.sfc
-```
-
-The bindings crate builds with `extension-module`, so its Rust test binaries
-don't link. `cargo test -p sdnes-core` covers all the Rust logic.
-
-## Open questions
-
-See the decisions list in the milestone reply. Summaries:
-
-1. Event timing: dispatch at instruction boundaries, or on every bus access?
-2. Cycle values: verify the 6/8/12 table against a timing reference.
-3. Save-state ROM identity: size only for now; CRC32 is the likely next step.
-4. Transactional `load_state`.
-
-## Run it
-
-Run these from the repo root and paste anything that fails:
-
-```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p sdnes-core
 
-python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install maturin pytest numpy
 maturin develop
-pytest
+python -m pytest -q
 ```
 
-If `cargo fmt --check` complains, run `cargo fmt --all` and it will fix formatting. Clippy warnings are a real signal, so I'd rather you show me the warning than suppress it.
+Use `cargo test -p sdnes-core`, not `cargo test --workspace`. The bindings
+crate uses PyO3's `extension-module` feature, so its Rust test binaries do not
+link in the normal way. The core crate contains the Rust logic and its tests.
 
+The tests create synthetic ROM data where needed. They do not require a
+commercial ROM.
 
-## Next
+## Run
 
-Once `cargo test -p sdnes-core` and `pytest` pass, milestone 2 covers all 24 addressing modes (with direct-page wrap and bank-wrap rules), then ADC/SBC in binary and decimal mode for 8 and 16 bits, with tests for the BCD edge cases and the M/X flag combinations. Send me the output of the run commands, plus your answers to the decisions above.
+Supply your own `.sfc` or `.smc` file:
+
+```bash
+python -m frontend.app "path/to/game.sfc"
+```
+
+Run a fixed number of frames:
+
+```bash
+python -m frontend.app "path/to/game.sfc" --frames 300
+```
+
+Disable audio:
+
+```bash
+python -m frontend.app "path/to/game.sfc" --no-audio
+```
+
+At present, Escape or closing the window exits. Keyboard-to-joypad mapping has
+not been implemented yet.
+
+## Development notes
+
+See `RUST-NOTES.md` for implementation notes, design decisions and every
+unverified timing or hardware-layout assumption. Values that have not been
+checked against a reliable source are marked `ASSUMPTION` in both the code and
+the notes.
+
+## Licence
+
+See `LICENSE`.
