@@ -917,3 +917,7 @@ ASSUMPTION:
 - Force-black uses the CGWSEL bits 7-6 encoding from the reference (3 always, 2 math window, 1 outside, 0 never).
 - Math reads COLDATA as it stands when the line is drawn at its scanline start.
 - CGWSEL, CGADSUB and COLDATA bit meanings are now taken from the supplied reference. The second source is still open.
+## 7f play test: findings (frames 400 and 600)
+- A/B at frame 400: CGWSEL $02 (math always) gives a clear sky with no box. CGWSEL $12 gives the box. The box comes from the math window, not from the sky layer.
+- Window values on lines 118-119, 128-129 and 165-166 are WH0=$00, WH1=$FF, a full-width window on those rows. The stripes probably come from these rows. Source of the writes not yet checked (HDMA or CPU).
+- OPEN: CGWSEL bits 5-4. The supplied reference reads 1 as "math inside the math window". Another documentation reading calls these bits "prevent colour math", which reverses the regions. The test `test_fixed_colour_shows_only_inside_the_window` encodes the supplied reading and may need reversing. Needs a second source.
