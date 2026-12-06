@@ -7,6 +7,7 @@
 //!
 //! Every rule marked ASSUMPTION is also listed in RUST-NOTES.md.
 
+pub mod colour;
 pub mod memory;
 pub mod render;
 
@@ -34,6 +35,7 @@ pub const M7A: u16 = 0x211B;
 pub const M7B: u16 = 0x211C;
 pub const CGADD: u16 = 0x2121;
 pub const CGDATA: u16 = 0x2122;
+pub const COLDATA: u16 = 0x2132;
 pub const MPYL: u16 = 0x2134;
 pub const MPYM: u16 = 0x2135;
 pub const MPYH: u16 = 0x2136;
@@ -77,6 +79,9 @@ pub struct Ppu {
     scroll: [u16; SCROLL_REGS],
     /// Low byte waiting for its high byte, one slot per scroll register.
     scroll_low: [Option<u8>; SCROLL_REGS],
+    /// Sub-screen backdrop colour from COLDATA, BGR555. Each write changes only
+    /// the channels it selects, so this is state, not the last value written.
+    fixed_colour: u16,
     /// 256x224 framebuffer, one little-endian BGR555 word per pixel.
     /// Not saved: it is redrawn every line, and would add 112 KB per state.
     fb: Vec<u8>,
@@ -105,6 +110,7 @@ impl Default for Ppu {
             scroll: [0; SCROLL_REGS],
             scroll_low: [None; SCROLL_REGS],
             fb: vec![0; render::FB_BYTES],
+            fixed_colour: 0,
         }
     }
 }
@@ -146,6 +152,7 @@ impl Ppu {
                 self.cgram_read_high = false;
             }
             CGDATA => self.write_cgram(value),
+            COLDATA => self.fixed_colour = colour::apply_coldata(self.fixed_colour, value),
             _ => {}
         }
     }
@@ -349,6 +356,7 @@ impl Ppu {
             w.put_u16(*value);
             put_opt(w, *low);
         }
+        w.put_u16(self.fixed_colour);
     }
 
     pub fn parse(r: &mut StateReader) -> Result<Self, StateError> {
@@ -376,6 +384,10 @@ impl Ppu {
         for (value, low) in ppu.scroll.iter_mut().zip(ppu.scroll_low.iter_mut()) {
             *value = r.get_u16()?;
             *low = get_opt(r)?;
+        }
+        ppu.fixed_colour = r.get_u16()?;
+        if (ppu.fixed_colour & 0x8000) != 0 {
+            return Err(StateError::BadValue);
         }
         Ok(ppu)
     }
@@ -577,6 +589,7 @@ mod tests {
         p.write(M7A, 0x34);
         p.write(M7A, 0x12);
         p.write(M7B, 0xFD);
+        p.write(COLDATA, 0xA5);
 
         let mut w = StateWriter::new();
         p.save(&mut w);

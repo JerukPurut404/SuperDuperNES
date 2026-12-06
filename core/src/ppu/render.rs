@@ -1,11 +1,11 @@
-//! Background rendering and the framebuffer (milestone 7c).
+//! Background rendering and the framebuffer (milestones 7c and 7f).
 //!
 //! Scope: BG mode 1 on three layers, 8x8 and 16x16 tiles, per-tile flips and
-//! priority, the BG3-on-top bit, INIDISP brightness, and forced blank. Other
-//! modes draw the backdrop only until later milestones add them. Sprites,
-//! windows, mosaic, mode 7, and colour math are not modelled. TM main-screen
-//! BG enables are respected; TS/sub-screen rendering is deferred with colour
-//! math.
+//! priority, the BG3-on-top bit, INIDISP brightness, forced blank, the TM and
+//! TS layer enables, and colour math (see `colour.rs`) on the backdrop and BG
+//! layers, limited to the math window. Other modes draw the backdrop, unblended,
+//! until later milestones add them. Sprites, BG/OBJ windows, mosaic, mode 7 and
+//! hi-res are not modelled.
 //!
 //! A line is drawn when its scanline-start event fires, from register and VRAM
 //! state at that moment, so writes made partway through a line show on the next
@@ -25,8 +25,10 @@ const BG3SC: u16 = 0x2109;
 const BG12NBA: u16 = 0x210B;
 const BG34NBA: u16 = 0x210C;
 
-/// In mode 1, TM bits 0-2 enable BG1-BG3 on the main screen.
+/// TM bits 0-2 enable BG1-BG3 on the main screen.
 const MAIN_SCREEN_ENABLE: u16 = 0x212C;
+/// TS bits 0-2 enable BG1-BG3 on the subscreen, used by colour math.
+const SUB_SCREEN_ENABLE: u16 = 0x212D;
 
 /// BGMODE bit 3 puts BG3 in front in mode 1. ASSUMPTION.
 const BGMODE_BG3_TOP: u8 = 0x08;
@@ -185,6 +187,24 @@ fn fill_row(fb: &mut [u8], word: u16) {
     }
 }
 
+/// The front-most opaque pixel among the layers enabled in `mask`, as
+/// (layer, colour index). `order` runs front to back.
+fn front_pixel(
+    raw: &[Option<(u8, bool)>; 3],
+    order: &[(usize, bool); 6],
+    mask: u8,
+) -> Option<(usize, u8)> {
+    order.iter().find_map(|&(layer, high)| {
+        if ((mask >> layer) & 1) == 0 {
+            return None;
+        }
+        match raw[layer] {
+            Some((index, priority)) if priority == high => Some((layer, index)),
+            _ => None,
+        }
+    })
+}
+
 impl Ppu {
     /// The framebuffer: FB_WIDTH x FB_HEIGHT pixels, one little-endian BGR555
     /// word each. Not part of the save state.
@@ -202,9 +222,21 @@ impl Ppu {
         debug_assert!(line < FB_HEIGHT, "line {line} is off screen");
         let inidisp = self.reg(INIDISP);
         let bgmode = self.reg(BGMODE);
-        let main_screen_enable = self.reg(MAIN_SCREEN_ENABLE);
         let brightness = inidisp & 0x0F;
-        let backdrop = scaled(cgram_word(&self.cgram, 0), brightness);
+        let main_mask = self.reg(MAIN_SCREEN_ENABLE);
+        let sub_mask = self.reg(SUB_SCREEN_ENABLE);
+        let cgwsel = self.reg(colour::CGWSEL);
+        let cgadsub = self.reg(colour::CGADSUB);
+        let window = [
+            self.reg(colour::WH0),
+            self.reg(colour::WH1),
+            self.reg(colour::WH2),
+            self.reg(colour::WH3),
+        ];
+        let wobjsel = self.reg(colour::WOBJSEL);
+        let wobjlog = self.reg(colour::WOBJLOG);
+        let fixed = self.fixed_colour;
+        let backdrop = cgram_word(&self.cgram, 0);
         let layers = self.mode1_layers();
         let order = if (bgmode & BGMODE_BG3_TOP) != 0 {
             &ORDER_BG3_TOP
@@ -224,40 +256,53 @@ impl Ppu {
             return;
         }
         if (bgmode & 0x07) != 1 {
-            fill_row(fb, backdrop);
+            fill_row(fb, scaled(backdrop, brightness));
             return;
         }
+
+        let sub_layers = colour::subscreen_layers_on(cgwsel);
         for x in 0..FB_WIDTH {
-            let samples = [
-                if (main_screen_enable & 0x01) != 0 {
-                    layers[0].sample(vram, x, line)
-                } else {
-                    None
-                },
-                if (main_screen_enable & 0x02) != 0 {
-                    layers[1].sample(vram, x, line)
-                } else {
-                    None
-                },
-                if (main_screen_enable & 0x04) != 0 {
-                    layers[2].sample(vram, x, line)
-                } else {
-                    None
-                },
+            let raw = [
+                layers[0].sample(vram, x, line),
+                layers[1].sample(vram, x, line),
+                layers[2].sample(vram, x, line),
             ];
-            // The first layer in front order that has an opaque pixel of the
-            // matching priority wins.
-            let colour = order
-                .iter()
-                .find_map(|&(layer, high)| match samples[layer] {
-                    Some((index, priority)) if priority == high => Some(index),
-                    _ => None,
-                });
-            let word = match colour {
-                Some(index) => scaled(cgram_word(cgram, index), brightness),
-                None => backdrop,
+            let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
+            let main = front_pixel(&raw, order, main_mask);
+            let sub = if sub_layers {
+                front_pixel(&raw, order, sub_mask)
+            } else {
+                None
             };
-            put_pixel(fb, x, word);
+
+            // Main pixel: the layer's colour, or the backdrop when nothing is
+            // opaque. Force-black zeroes it before math.
+            let (source, main_word) = match main {
+                Some((layer, index)) => (Some(layer), cgram_word(cgram, index)),
+                None => (None, backdrop),
+            };
+            let forced_black = colour::force_black(cgwsel, in_window);
+            let main_word = if forced_black { 0 } else { main_word };
+
+            // Subscreen pixel: a layer's colour, or the fixed colour (COLDATA).
+            let sub_word = match sub {
+                Some((_, index)) => cgram_word(cgram, index),
+                None => fixed,
+            };
+
+            let math = colour::math_allowed(cgwsel, in_window)
+                && colour::math_enabled_for(cgadsub, source);
+            let word = if math {
+                colour::combine(
+                    main_word,
+                    sub_word,
+                    (cgadsub & colour::SUBTRACT) != 0,
+                    colour::half_applies(cgadsub, sub_layers, sub.is_some(), forced_black),
+                )
+            } else {
+                main_word
+            };
+            put_pixel(fb, x, scaled(word, brightness));
         }
     }
 
@@ -355,7 +400,6 @@ mod tests {
         set_colour(&mut p, 0, 0x7C00);
         set_colour(&mut p, 1, 0x001F);
         set_colour(&mut p, 17, 0x03E0);
-
         p.write(BG1SC, 0x00);
         p.write(BG2SC, 0x04);
         p.write(BG12NBA, 0x31);
@@ -474,9 +518,11 @@ mod tests {
         p.write(BG34NBA, 0x02);
         poke_words(&mut p, 0x0800, &[0x2001 | (1 << 10)]);
         poke_words(&mut p, 0x4000 + 16, &[0x00FFu16; 8]);
+
         p.write(MAIN_SCREEN_ENABLE, 0x03);
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x001F);
+
         p.write(MAIN_SCREEN_ENABLE, 0x07);
         p.render_line(0);
         // High-priority BG3 is in front of high-priority BG1.
@@ -577,6 +623,7 @@ mod tests {
         p.write(VMADDL, 0x00);
         p.write(VMDATAL, 0xAB);
         assert_eq!(p.vram()[0], 0xAB);
+
         // Leaving forced blank outside V-blank closes the window.
         p.write(INIDISP, 0x0F);
         p.write(VMDATAL, 0xCD);
@@ -586,6 +633,7 @@ mod tests {
         p.write(OAMDATA, 0x22);
         assert_eq!(p.oam()[0], 0x00);
         assert_eq!(p.oam()[1], 0x00);
+
         // V-blank reopens the window.
         p.set_in_vblank(true);
         p.write(OAMADDL, 0x00);
@@ -615,5 +663,57 @@ mod tests {
         assert_eq!(loaded, p);
         assert_eq!(loaded.scroll[5], 0x312);
         assert_eq!(loaded.scroll_low[0], Some(0x34));
+    }
+
+    #[test]
+    fn fixed_colour_adds_to_the_backdrop_only_inside_the_math_window() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x00); // backdrop only on the main screen
+        set_colour(&mut p, 0, 0x0000);
+        p.write(COLDATA, 0x33); // fixed colour: red 19
+        p.write(colour::CGADSUB, 0x20); // math on the backdrop
+        p.write(colour::CGWSEL, 0x12); // math inside the math window only
+        p.write(colour::WOBJSEL, 0x23); // window 1 outside, so math at the edges
+        p.write(colour::WH0, 62);
+        p.write(colour::WH1, 194);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 19);
+        assert_eq!(pixel(&p, 128, 0), 0);
+    }
+
+    #[test]
+    fn subscreen_layer_replaces_the_fixed_colour() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x00);
+        p.write(SUB_SCREEN_ENABLE, 0x01); // BG1 on the subscreen
+        set_colour(&mut p, 0, 0x0000);
+        set_colour(&mut p, 1, 0x001F);
+        p.write(COLDATA, 0x2A); // fixed colour: red 10, hidden by the BG1 pixel
+        p.write(colour::CGWSEL, 0x02); // subscreen layers on, math always
+        p.write(colour::CGADSUB, 0x20); // math on the backdrop
+        p.write(BG12NBA, 0x01);
+        poke_words(&mut p, 0x0000, &[0x0001]);
+        poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+    }
+
+    #[test]
+    fn half_is_ignored_on_a_transparent_subscreen_only_when_subscreen_layers_are_on() {
+        let mut p = Ppu::default();
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x00);
+        p.write(COLDATA, 0x33); // fixed colour: red 19
+        p.write(colour::CGADSUB, 0x60); // math on the backdrop, halved
+                                        // Subscreen layers off: the fixed colour counts as a pixel and is halved.
+        p.write(colour::CGWSEL, 0x00);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 9);
+        // Subscreen layers on but empty: the fixed colour is not halved.
+        p.write(colour::CGWSEL, 0x02);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 19);
     }
 }

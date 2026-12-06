@@ -899,3 +899,21 @@ ASSUMPTION:
 
 ASSUMPTION:
 - AUDIO_TARGET_MS = 60 is still hand-picked; keep it until a longer session confirms it.
+
+## 7f: colour math (fixed colour, add/subtract, half, math window)
+
+- COLDATA accumulates into `Ppu::fixed_colour` (BGR555). Each write changes only the channels it selects. The field is saved in the PPU chunk, so STATE_VERSION moves 17 -> 18. Older save states are refused.
+- `colour.rs`: window areas (WOBJSEL bits 5-4 and 7-6, WH0-WH3), mask logic (WOBJLOG bits 3-2), CGWSEL gates for math and force-black, CGADSUB enable bits, add/subtract with saturation, half.
+- `render.rs`: samples the three layers; takes the front-most opaque main pixel (TM) and subscreen pixel (TS, only when CGWSEL bit 1 is set); applies math; then brightness. The fixed colour stands in for an empty subscreen.
+- Scope: math window only. BG/OBJ window masks, TMW and TSW are not modelled. Modes other than 1 draw the backdrop unblended.
+- Prediction from the frame-400 register values: math at x < 62 and x > 194, with the backdrop tinted red 19 there. Not yet confirmed in a play session.
+- Tests: `colour.rs` (9), `render.rs` (3 new), `tests/test_colour_math.py` (1).
+
+ASSUMPTION:
+- A window area value of 3 is treated as outside. The reference lists 2 as outside and does not list 3.
+- Subscreen priority: the front-most opaque pixel, with no priority comparison. This is the proposal you agreed to; the reference marks the rule "XXX".
+- Colour math is applied after layer composition and before brightness.
+- Half is ignored on a transparent subscreen when CGWSEL bit 1 is set. When bit 1 is clear, the fixed colour counts as a pixel and may be halved (reference half-colour note).
+- Force-black uses the CGWSEL bits 7-6 encoding from the reference (3 always, 2 math window, 1 outside, 0 never).
+- Math reads COLDATA as it stands when the line is drawn at its scanline start.
+- CGWSEL, CGADSUB and COLDATA bit meanings are now taken from the supplied reference. The second source is still open.
