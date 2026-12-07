@@ -56,11 +56,17 @@ pub fn decode(bank: u8, offset: u16) -> Region {
 
 /// Master-clock cycles for one CPU access to this address.
 pub fn access_cycles(bank: u8, offset: u16, fast_rom: bool) -> u64 {
+    let sram_window = sram::is_sram_bank(bank) && offset < 0x8000;
+    timing(bank, offset, fast_rom, sram_window)
+}
+
+/// Timing rules shared by every map. `sram_window` marks a cartridge-RAM
+/// access, which costs 8 cycles even under FastROM. ASSUMPTION.
+pub(super) fn timing(bank: u8, offset: u16, fast_rom: bool, sram_window: bool) -> u64 {
     if bank == 0x7E || bank == 0x7F {
         return 8;
     }
-    // Cartridge SRAM is 8 cycles even under FastROM. ASSUMPTION.
-    if sram::is_sram_bank(bank) && offset < 0x8000 {
+    if sram_window {
         return 8;
     }
     if is_system_bank(bank) {

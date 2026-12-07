@@ -10,7 +10,9 @@
 
 pub mod crc;
 pub mod header;
+pub mod hirom;
 pub mod lorom;
+pub mod map;
 pub mod sram;
 
 use crate::apu::{Apu, APU_FIRST, APU_LAST};
@@ -19,7 +21,8 @@ use crate::ppu::Ppu;
 use crate::state::{StateError, StateReader, StateWriter};
 use crate::sysregs::{Requests, SysRegs};
 use crc::crc32;
-use lorom::{access_cycles, decode, Region};
+use lorom::Region;
+use map::MapKind;
 
 pub const WRAM_SIZE: usize = 128 * 1024;
 const ADDRESS_MASK: u32 = 0x00FF_FFFF;
@@ -76,6 +79,10 @@ pub struct Bus {
     /// When true, banks $80-$FF use 6-cycle ROM timing (combined with MEMSEL).
     pub fast_rom: bool,
     pub open_bus_mode: OpenBusMode,
+    /// Memory map of the loaded cartridge, set by `load_rom` from the header.
+    map: MapKind,
+    /// Header chosen by `load_rom`. None when no plausible header was found.
+    header: Option<header::CartHeader>,
     /// System registers at $4200-$421F. Public so the frame code can drive them.
     pub sysregs: SysRegs,
     /// DMA channel registers and $420C. Public so the machine can run transfers.
@@ -107,6 +114,8 @@ impl Bus {
             clock: 0,
             fast_rom: false,
             open_bus_mode: OpenBusMode::LastValue,
+            map: MapKind::LoRom,
+            header: None,
             sysregs: SysRegs::default(),
             dma: Dma::default(),
             ppu: Ppu::default(),
@@ -145,10 +154,11 @@ impl Bus {
             image.to_vec()
         };
         self.rom_crc = crc32(&self.rom);
-        let parsed = header::parse_lorom(&self.rom);
-        // ASSUMPTION: a ROM whose header fails validation runs as SlowROM with no SRAM.
-        self.fast_rom = parsed.as_ref().is_some_and(|h| h.fast_rom);
-        self.sram = vec![0; parsed.map_or(0, |h| h.sram_size_bytes)];
+        // ASSUMPTION: a ROM with no plausible header runs as LoROM, SlowROM, with no SRAM.
+        self.header = header::select(&self.rom);
+        self.map = self.header.map_or(MapKind::LoRom, |h| h.map_kind);
+        self.fast_rom = self.header.is_some_and(|h| h.fast_rom);
+        self.sram = vec![0; self.header.map_or(0, |h| h.sram_size_bytes)];
     }
 
     pub fn rom_len(&self) -> usize {
@@ -158,6 +168,14 @@ impl Bus {
     /// CRC-32 of the ROM data, with any copier header removed.
     pub fn rom_crc(&self) -> u32 {
         self.rom_crc
+    }
+    /// Header chosen at load time, or None when no plausible header was found.
+    pub fn cart_header(&self) -> Option<header::CartHeader> {
+        self.header
+    }
+    /// Memory map of the loaded cartridge.
+    pub fn map_kind(&self) -> MapKind {
+        self.map
     }
 
     /// Current cartridge SRAM contents. Empty when the cartridge has no SRAM.
@@ -179,7 +197,12 @@ impl Bus {
     pub fn read(&mut self, addr: u32) -> u8 {
         let addr = addr & ADDRESS_MASK;
         let (bank, offset) = split(addr);
-        self.clock += access_cycles(bank, offset, self.fast_rom && self.sysregs.memsel());
+        self.clock += map::access_cycles(
+            self.map,
+            bank,
+            offset,
+            self.fast_rom && self.sysregs.memsel(),
+        );
         self.read_effect(bank, offset)
     }
 
@@ -187,7 +210,12 @@ impl Bus {
     pub fn write(&mut self, addr: u32, value: u8) {
         let addr = addr & ADDRESS_MASK;
         let (bank, offset) = split(addr);
-        self.clock += access_cycles(bank, offset, self.fast_rom && self.sysregs.memsel());
+        self.clock += map::access_cycles(
+            self.map,
+            bank,
+            offset,
+            self.fast_rom && self.sysregs.memsel(),
+        );
         self.write_effect(bank, offset, value);
     }
 
@@ -244,7 +272,7 @@ impl Bus {
 
     /// Runs the effects of a read (side effects included) and updates the open-bus latch.
     fn read_effect(&mut self, bank: u8, offset: u16) -> u8 {
-        let found = match decode(bank, offset) {
+        let found = match map::decode(self.map, bank, offset) {
             // Some registers clear a flag when read, so this path needs &mut self.
             Region::Io => self.io_read(offset),
             Region::Wram(_) | Region::Rom(_) | Region::Sram(_) | Region::OpenBus => {
@@ -259,7 +287,7 @@ impl Bus {
     /// Runs the effects of a write and updates the open-bus latch.
     fn write_effect(&mut self, bank: u8, offset: u16, value: u8) {
         self.open_bus = value;
-        match decode(bank, offset) {
+        match map::decode(self.map, bank, offset) {
             Region::Wram(index) => self.wram[index as usize] = value,
             Region::Sram(linear) => {
                 if let Some(slot) = self.sram_slot(linear) {
@@ -333,7 +361,7 @@ impl Bus {
 
     /// Returns the byte stored at this bank and offset, or None if nothing answers.
     fn lookup(&self, bank: u8, offset: u16) -> Option<u8> {
-        match decode(bank, offset) {
+        match map::decode(self.map, bank, offset) {
             Region::Wram(index) => Some(self.wram[index as usize]),
             Region::Rom(index) => {
                 if self.rom.is_empty() {
@@ -780,5 +808,75 @@ mod ppu_routing_tests {
         let mut bus = Bus::new();
         bus.dma_b_write(0x2118, 0xAB);
         assert_eq!(bus.ppu.vram()[0], 0xAB);
+    }
+}
+
+#[cfg(test)]
+mod hirom_routing_tests {
+    use super::*;
+
+    /// HiROM test image of `len` bytes. Byte i is (i >> 8) ^ (i >> 16), so each
+    /// 64 KB bank has its own pattern. A valid HiROM header sits at $FFC0.
+    fn hirom_test_rom(len: usize, sram_code: u8) -> Vec<u8> {
+        let mut rom: Vec<u8> = (0..len as u32)
+            .map(|i| ((i >> 8) as u8) ^ ((i >> 16) as u8))
+            .collect();
+        let h = 0xFFC0;
+        rom[h..h + 0x15].copy_from_slice(&[b'H'; 0x15]);
+        rom[h + 0x15] = 0x31; // HiROM board, FastROM
+        rom[h + 0x17] = 0x0A; // 1 MB
+        rom[h + 0x18] = sram_code;
+        let checksum: u16 = 0x1234;
+        rom[h + 0x1C..h + 0x1E].copy_from_slice(&(checksum ^ 0xFFFF).to_le_bytes());
+        rom[h + 0x1E..h + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom
+    }
+
+    #[test]
+    fn hirom_image_is_selected_and_maps_c0_to_ff() {
+        let mut bus = Bus::new();
+        bus.load_rom(&hirom_test_rom(0x40000, 0x00));
+        assert_eq!(bus.cart_header().map(|h| h.map_kind), Some(MapKind::HiRom));
+        assert_eq!(bus.map_kind(), MapKind::HiRom);
+        // $C1:8100 is file $18100 (pattern 0x81 ^ 1); $C2:8100 is file $28100 (0x81 ^ 2).
+        assert_eq!(bus.peek(0xC1_8100), 0x80);
+        assert_eq!(bus.peek(0xC2_8100), 0x83);
+    }
+
+    #[test]
+    fn hirom_low_banks_mirror_the_upper_halves() {
+        let mut bus = Bus::new();
+        bus.load_rom(&hirom_test_rom(0x40000, 0x00));
+        // $00:8100 and $80:8100 are file $8100; $01:8100 and $81:8100 are file $18100.
+        assert_eq!(bus.peek(0x00_8100), 0x81);
+        assert_eq!(bus.peek(0x80_8100), 0x81);
+        assert_eq!(bus.peek(0x01_8100), 0x80);
+        assert_eq!(bus.peek(0x81_8100), 0x80);
+        // $40:0100 is the start of file bank 0.
+        assert_eq!(bus.peek(0x40_0100), 0x01);
+    }
+
+    #[test]
+    fn hirom_sram_is_banks_20_3f_and_a0_bf_at_6000() {
+        let mut bus = Bus::new();
+        bus.load_rom(&hirom_test_rom(0x40000, 0x03));
+        assert_eq!(bus.sram().len(), 8 * 1024);
+        bus.write(0x20_6010, 0x5A);
+        assert_eq!(bus.peek(0x20_6010), 0x5A);
+        assert_eq!(bus.peek(0xA0_6010), 0x5A);
+        // Bank $70 is ROM under HiROM, so a write there changes nothing.
+        bus.write(0x70_6010, 0xFF);
+        assert_eq!(bus.sram()[0x10], 0x5A);
+    }
+
+    #[test]
+    fn hirom_f0_banks_use_rom_timing() {
+        let mut bus = Bus::new();
+        bus.load_rom(&hirom_test_rom(0x40000, 0x00));
+        let _ = bus.sysregs.write(crate::sysregs::MEMSEL, 0x01);
+        let before = bus.clock;
+        bus.read(0xF0_0000);
+        assert_eq!(bus.clock - before, 6);
     }
 }

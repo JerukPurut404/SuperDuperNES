@@ -83,26 +83,30 @@ impl PyMachine {
         self.inner.bus.rom_len()
     }
 
-    /// Cartridge header from the LoROM header block at $00:FFC0.
-    /// Returns None if the header checksum does not validate.
+    /// Cartridge header chosen at load time (LoROM at $7FC0 or HiROM at $FFC0).
+    /// Returns None if neither candidate header scores as plausible.
+    /// `map` is "lorom" or "hirom"; `checksum_ok` reports the checksum pair.
     fn rom_info<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let block: Vec<u8> = (0..0x40u32)
-            .map(|i| self.inner.bus.peek(0x00FFC0 + i))
-            .collect();
-        let Some(h) = sdnes_core::bus::header::parse_block(&block) else {
+        let Some(h) = self.inner.bus.cart_header() else {
             return Ok(None);
+        };
+        let map = match h.map_kind {
+            sdnes_core::bus::map::MapKind::LoRom => "lorom",
+            sdnes_core::bus::map::MapKind::HiRom => "hirom",
         };
         let d = PyDict::new_bound(py);
         d.set_item(
             "title",
             String::from_utf8_lossy(&h.title).trim_end().to_string(),
         )?;
+        d.set_item("map", map)?;
         d.set_item("map_mode", h.map_mode)?;
         d.set_item("chipset", h.chipset)?;
         d.set_item("rom_size", h.rom_size_bytes)?;
         d.set_item("sram_size", h.sram_size_bytes)?;
         d.set_item("fast_rom", h.fast_rom)?;
         d.set_item("reset_vector", h.reset_vector)?;
+        d.set_item("checksum_ok", h.checksum_ok)?;
         Ok(Some(d))
     }
 

@@ -1046,3 +1046,38 @@ Tests: nine in `core/src/ppu/sprites.rs`, all ROM-free.
 - Tests added: 4 (range and time flags, forced-blank flags, save/parse round trip).
 - Deviation from the plan (2b-i notes, appended here): the sprite colour-math helper is `math_enabled_for_source` in `render.rs`. `colour.rs` is unchanged in this step.
 - Play-test (user, Super Mario World, working tree with 2b-i and 2b-ii): Mario, coins and the Nintendo logo draw. The sprite Y top-line ASSUMPTION is not yet checked against a measured comparison (plan step 8).
+
+## Milestone 4c: HiROM and header selection
+
+Cartridges are mapped by header selection. `header::select` scores a LoROM candidate at `$7FC0` and a HiROM candidate at `$FFC0`. The higher score wins, ties go to LoROM, and a minimum score of 3 is required. The selected `MapKind` routes `map::decode` and `map::access_cycles` to `lorom` or `hirom`.
+
+Changes:
+- `core/src/bus/map.rs` (new): `MapKind { LoRom, HiRom }` and the dispatch functions.
+- `core/src/bus/hirom.rs` (new): HiROM decoder and bus timing.
+- `core/src/bus/header.rs`: `parse_block(block, kind)`, `score`, `select`, `candidate`. `parse_lorom` removed.
+- `core/src/bus/lorom.rs`: timing body moved into `timing(bank, offset, fast_rom, sram_window)`. Behaviour unchanged.
+- `core/src/bus/mod.rs`: `map` and `header` fields, `cart_header()`, `map_kind()`. All decode and timing calls go through `map::`.
+- `bindings-python/src/lib.rs`: `rom_info()` reports the selected header, with new keys `map` and `checksum_ok`.
+- `tests/test_header.py`: rewritten. Three tests: LoROM fields, bad checksum flagged, HiROM selected at `$FFC0`.
+
+Spec corrections (behaviour changes, stated):
+- `parse_block` no longer returns None on a bad checksum or a HiROM-style map byte. The old Rust tests `rejects_a_bad_checksum_pair` and `rejects_hirom_style_map_mode` are replaced by `bad_checksum_is_flagged_not_rejected` and `hirom_style_map_mode_parses_as_hirom`. The checksum is one score input, not a gate. Reference: snes9x scores the checksum as a soft value in `ScoreLoROM` and `ScoreHiROM` (memmap.cpp), not as a rejection.
+- `rom_info()` returns the selected header with `checksum_ok` False, where it previously returned None.
+- Python `test_bad_checksum_gives_no_header` is replaced by `test_bad_checksum_is_flagged_not_rejected`.
+- `parse_lorom` is removed; `header::select` replaces it.
+
+ASSUMPTIONs:
+- HiROM layout: banks `$40–$7D` and `$C0–$FF` are full-bank ROM. Banks `$00–$3F` and `$80–$BF` map offsets `$8000–$FFFF` to ROM at `bank & $3F`. Checked only against the synthetic tests and one HiROM cartridge's header.
+- HiROM SRAM window: banks `$20–$3F` and `$A0–$BF`, offsets `$6000–$7FFF`, 8 KB per bank, linear index `(bank & 0x1F) * 0x2000 + (offset − 0x6000)`.
+- HiROM banks `$F0–$FD` lower half are ROM with ROM timing. Under LoROM they are SRAM at 8 cycles. Unverified.
+- Header scoring weights: checksum OK +2; map bit 0 agrees with the candidate kind +1; reset vector at or above `$8000` +1; title all printable `0x20–0x7E` +1. `MIN_SCORE` = 3. Ties go to LoROM.
+- No state version change. The map kind follows from the header of the loaded ROM, which the save-state ROM CRC already pins. `STATE_VERSION` stays 20.
+
+Tests:
+- `cargo test -p sdnes-core`: 513 passed (498 before).
+- `python -m pytest -q`: 121 passed (120 before; `test_header.py` now has 3 tests).
+
+Open:
+- `core/src/cpu/access.rs` line 74 still calls `lorom::access_cycles`. It differs from the HiROM timing only for banks `$F0–$FD` (lower half). Switch to `bus.map_kind()` once the file is pasted.
+- Super Bomberman 2 (USA) trace not yet re-run after this milestone.
+- README Known gaps: add HiROM status after the trace.

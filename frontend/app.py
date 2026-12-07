@@ -18,10 +18,14 @@ import argparse
 import ctypes
 import sys
 import time
+import warnings
 from contextlib import ExitStack
 from pathlib import Path
 
-import sdl2
+with warnings.catch_warnings():
+    # pysdl2 announces its pysdl2-dll binaries on import. The notice is harmless.
+    warnings.filterwarnings("ignore", message="Using SDL2 binaries", category=UserWarning)
+    import sdl2
 
 import sdnes
 from frontend.audio import BYTES_PER_FRAME, SAMPLE_RATE, AudioOut
