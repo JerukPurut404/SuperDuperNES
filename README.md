@@ -64,7 +64,7 @@ Current snapshot, as of the 7f follow-up commit:
 - **Deterministic scheduling.** Events are ordered by absolute master-clock
   time and insertion sequence.
 - **Save states are versioned data.** They use the `SDNESv01` magic,
-  `STATE_VERSION` 18, and length-prefixed chunks:
+  `STATE_VERSION` 19, and length-prefixed chunks:
   `CPU `, `BUS `, `SREG`, `DMA `, `PPU `, `APU ` and `SCHD`.
 - **Python is the frontend boundary.** The desktop application talks to the
   core only through the PyO3 `sdnes.Machine` API.
@@ -109,7 +109,7 @@ Current snapshot, as of the 7f follow-up commit:
 - [ ] Keyboard and controller input mapping
 - [ ] Save-state hotkeys and persistent SRAM files
 - [ ] Rewind and frontend UI
-- [ ] Multiply/divide register timing and result behaviour
+- [ ] Multiply/divide timing: results are set at the write; the 8- and 16-cycle waits are not modelled (ASSUMPTION)
 - [ ] Android build and frontend
 
 

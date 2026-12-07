@@ -1,5 +1,6 @@
 //! System registers at $4200–$421F: NMI and IRQ control, status flags,
-//! auto-joypad results, and MEMSEL ($420D).
+//! auto-joypad results, MEMSEL ($420D), and the multiply and divide unit
+//! ($4202–$4206 write, $4214–$4217 read).
 //!
 //! This module holds the rules only. It does not know about the bus or the
 //! scheduler. The bus will route addresses here, and the event handler will
@@ -11,20 +12,31 @@
 use crate::state::{StateError, StateReader, StateWriter};
 
 pub const NMITIMEN: u16 = 0x4200;
+pub const WRMPYA: u16 = 0x4202;
+pub const WRMPYB: u16 = 0x4203;
+pub const WRDIVL: u16 = 0x4204;
+pub const WRDIVH: u16 = 0x4205;
+pub const WRDIVB: u16 = 0x4206;
 pub const HTIME_LOW: u16 = 0x4207;
 pub const HTIME_HIGH: u16 = 0x4208;
 pub const VTIME_LOW: u16 = 0x4209;
 pub const VTIME_HIGH: u16 = 0x420A;
+pub const RDDIVL: u16 = 0x4214;
+pub const RDDIVH: u16 = 0x4215;
+pub const RDMPYL: u16 = 0x4216;
+pub const RDMPYH: u16 = 0x4217;
 pub const RDNMI: u16 = 0x4210;
 pub const TIMEUP: u16 = 0x4211;
 pub const HVBJOY: u16 = 0x4212;
 pub const JOY_FIRST: u16 = 0x4218;
 pub const JOY_LAST: u16 = 0x421F;
+
 /// Write-only. Bit 0 selects FastROM timing for banks $80–$FF.
 pub const MEMSEL: u16 = 0x420D;
 
 /// RDNMI bits 3–0: CPU version. ASSUMPTION: 2.
 const CPU_VERSION: u8 = 0x02;
+
 /// The H and V compare values are 9 bits wide.
 const TIMER_MASK: u16 = 0x01FF;
 
@@ -68,6 +80,15 @@ pub struct SysRegs {
     joy: [u16; 4],
     /// MEMSEL bit 0. True means the CPU may use FastROM timing (if the header allows it).
     memsel: bool,
+    /// WRMPYA ($4202): multiplicand. Write-only.
+    mul_a: u8,
+    /// WRDIVL/WRDIVH ($4204/$4205): dividend. Write-only.
+    dividend: u16,
+    /// RDDIVL/RDDIVH ($4214/$4215): quotient of the last divide.
+    quotient: u16,
+    /// RDMPYL/RDMPYH ($4216/$4217): product of the last multiply, or the
+    /// remainder of the last divide.
+    product_or_remainder: u16,
 }
 
 impl SysRegs {
@@ -84,6 +105,20 @@ impl SysRegs {
         (self.nmitimen & 0x01) != 0
     }
 
+    /// Computes the divide started by a $4206 write. Division by zero gives
+    /// quotient $FFFF and remainder equal to the dividend.
+    /// ASSUMPTION: the hardware result for a zero divisor, from memory; not checked.
+    fn divide_by(&mut self, divisor: u8) {
+        if divisor == 0 {
+            self.quotient = 0xFFFF;
+            self.product_or_remainder = self.dividend;
+        } else {
+            let d = u16::from(divisor);
+            self.quotient = self.dividend / d;
+            self.product_or_remainder = self.dividend % d;
+        }
+    }
+
     /// Reads a register without side effects. `None` means this block does not
     /// answer at that address, so the bus returns open bus.
     pub fn peek(&self, addr: u16) -> Option<u8> {
@@ -96,6 +131,10 @@ impl SysRegs {
                 let [low, high] = self.joy[pad].to_le_bytes();
                 Some(if (addr & 1) == 0 { low } else { high })
             }
+            RDDIVL => Some(self.quotient.to_le_bytes()[0]),
+            RDDIVH => Some(self.quotient.to_le_bytes()[1]),
+            RDMPYL => Some(self.product_or_remainder.to_le_bytes()[0]),
+            RDMPYH => Some(self.product_or_remainder.to_le_bytes()[1]),
             _ => None,
         }
     }
@@ -142,6 +181,28 @@ impl SysRegs {
             }
             MEMSEL => {
                 self.memsel = (value & 0x01) != 0;
+                Requests::default()
+            }
+            WRMPYA => {
+                self.mul_a = value;
+                Requests::default()
+            }
+            WRMPYB => {
+                // A $4203 write starts the multiply with the current multiplicand.
+                self.product_or_remainder = u16::from(self.mul_a) * u16::from(value);
+                Requests::default()
+            }
+            WRDIVL => {
+                self.dividend = (self.dividend & 0xFF00) | u16::from(value);
+                Requests::default()
+            }
+            WRDIVH => {
+                self.dividend = (self.dividend & 0x00FF) | (u16::from(value) << 8);
+                Requests::default()
+            }
+            WRDIVB => {
+                // A $4206 write starts the divide with the current dividend.
+                self.divide_by(value);
                 Requests::default()
             }
             _ => Requests::default(),
@@ -232,6 +293,10 @@ impl SysRegs {
             w.put_u16(*word);
         }
         w.put_bool(self.memsel);
+        w.put_u8(self.mul_a);
+        w.put_u16(self.dividend);
+        w.put_u16(self.quotient);
+        w.put_u16(self.product_or_remainder);
     }
 
     /// Reads a saved block into a new value. The caller swaps it in only after
@@ -247,6 +312,10 @@ impl SysRegs {
         let buttons = [r.get_u16()?, r.get_u16()?, r.get_u16()?, r.get_u16()?];
         let joy = [r.get_u16()?, r.get_u16()?, r.get_u16()?, r.get_u16()?];
         let memsel = r.get_bool()?;
+        let mul_a = r.get_u8()?;
+        let dividend = r.get_u16()?;
+        let quotient = r.get_u16()?;
+        let product_or_remainder = r.get_u16()?;
         if htime > TIMER_MASK || vtime > TIMER_MASK {
             return Err(StateError::BadValue);
         }
@@ -261,6 +330,10 @@ impl SysRegs {
             buttons,
             joy,
             memsel,
+            mul_a,
+            dividend,
+            quotient,
+            product_or_remainder,
         })
     }
 }
@@ -268,6 +341,13 @@ impl SysRegs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads a 16-bit result as the CPU does: low byte first.
+    fn read_word(regs: &SysRegs, low: u16) -> u16 {
+        let lo = regs.peek(low).expect("result register is readable");
+        let hi = regs.peek(low + 1).expect("result register is readable");
+        u16::from_le_bytes([lo, hi])
+    }
 
     #[test]
     fn power_on_reads_no_flags_and_cpu_version() {
@@ -379,24 +459,20 @@ mod tests {
         let mut regs = SysRegs::default();
         let _ = regs.write(HTIME_LOW, 100);
         let _ = regs.write(VTIME_LOW, 7);
-
         // H only: any line, at dot == HTIME.
         let _ = regs.write(NMITIMEN, 0x10);
         assert!(regs.timer_matches(3, 100));
         assert!(!regs.timer_matches(7, 0));
-
         // V only: line == VTIME, at dot 0.
         let _ = regs.write(NMITIMEN, 0x20);
         assert!(regs.timer_matches(7, 0));
         assert!(!regs.timer_matches(7, 100));
         assert!(!regs.timer_matches(3, 0));
-
         // H and V together.
         let _ = regs.write(NMITIMEN, 0x30);
         assert!(regs.timer_matches(7, 100));
         assert!(!regs.timer_matches(7, 0));
         assert!(!regs.timer_matches(3, 100));
-
         // Off.
         let _ = regs.write(NMITIMEN, 0x00);
         assert!(!regs.timer_matches(7, 100));
@@ -409,7 +485,6 @@ mod tests {
         let _ = regs.write(HTIME_HIGH, 0x01);
         let _ = regs.write(NMITIMEN, 0x10);
         assert!(regs.timer_matches(0, 0x1FF));
-
         // Only bit 0 of the high write counts.
         let _ = regs.write(HTIME_HIGH, 0xFE);
         assert!(regs.timer_matches(0, 0xFF));
@@ -423,7 +498,6 @@ mod tests {
         let _ = regs.on_vblank_start();
         assert_eq!(regs.peek(JOY_FIRST), Some(0));
         regs.on_vblank_end();
-
         let _ = regs.write(NMITIMEN, 0x01);
         regs.set_buttons(3, 0x1234);
         let _ = regs.on_vblank_start();
@@ -510,5 +584,86 @@ mod tests {
             }
         );
         assert_eq!(nmi.merge(Requests::default()), nmi);
+    }
+
+    #[test]
+    fn multiply_puts_the_product_in_rdmpy() {
+        let mut regs = SysRegs::default();
+        let _ = regs.write(WRMPYA, 0x12);
+        let _ = regs.write(WRMPYB, 0x34);
+        assert_eq!(read_word(&regs, RDMPYL), 0x03A8);
+    }
+
+    #[test]
+    fn multiply_uses_the_multiplicand_at_the_multiplier_write() {
+        let mut regs = SysRegs::default();
+        let _ = regs.write(WRMPYA, 0x12);
+        let _ = regs.write(WRMPYB, 0x34);
+        // Changing $4202 alone starts nothing.
+        let _ = regs.write(WRMPYA, 0x02);
+        assert_eq!(read_word(&regs, RDMPYL), 0x03A8);
+    }
+
+    #[test]
+    fn multiply_of_largest_bytes() {
+        let mut regs = SysRegs::default();
+        let _ = regs.write(WRMPYA, 0xFF);
+        let _ = regs.write(WRMPYB, 0xFF);
+        assert_eq!(read_word(&regs, RDMPYL), 0xFE01);
+    }
+
+    #[test]
+    fn divide_puts_quotient_and_remainder_in_their_registers() {
+        let mut regs = SysRegs::default();
+        let _ = regs.write(WRDIVL, 0x00);
+        let _ = regs.write(WRDIVH, 0x01);
+        let _ = regs.write(WRDIVB, 0x33);
+        // $0100 / $33 = 5 remainder 1.
+        assert_eq!(read_word(&regs, RDDIVL), 5);
+        assert_eq!(read_word(&regs, RDMPYL), 1);
+    }
+
+    #[test]
+    fn divide_uses_the_full_sixteen_bit_dividend() {
+        let mut regs = SysRegs::default();
+        let _ = regs.write(WRDIVL, 0xFF);
+        let _ = regs.write(WRDIVH, 0xFF);
+        let _ = regs.write(WRDIVB, 0xFF);
+        // $FFFF / $FF = $0101 remainder 0.
+        assert_eq!(read_word(&regs, RDDIVL), 0x0101);
+        assert_eq!(read_word(&regs, RDMPYL), 0);
+    }
+
+    #[test]
+    fn divide_by_zero_gives_all_ones_and_the_dividend() {
+        // ASSUMPTION: hardware result for a zero divisor, from memory; not checked.
+        let mut regs = SysRegs::default();
+        let _ = regs.write(WRDIVL, 0x34);
+        let _ = regs.write(WRDIVH, 0x12);
+        let _ = regs.write(WRDIVB, 0x00);
+        assert_eq!(read_word(&regs, RDDIVL), 0xFFFF);
+        assert_eq!(read_word(&regs, RDMPYL), 0x1234);
+    }
+
+    #[test]
+    fn operands_are_write_only() {
+        let regs = SysRegs::default();
+        for addr in [WRMPYA, WRMPYB, WRDIVL, WRDIVH, WRDIVB] {
+            assert_eq!(regs.peek(addr), None);
+        }
+    }
+
+    #[test]
+    fn multiply_and_divide_results_survive_save_and_parse() {
+        let mut regs = SysRegs::default();
+        let _ = regs.write(WRMPYA, 0x12);
+        let _ = regs.write(WRMPYB, 0x34);
+        let _ = regs.write(WRDIVL, 0x00);
+        let _ = regs.write(WRDIVH, 0x01);
+        let _ = regs.write(WRDIVB, 0x33);
+        let mut w = StateWriter::new();
+        regs.save(&mut w);
+        let mut r = StateReader::new(w.into_bytes());
+        assert_eq!(SysRegs::parse(&mut r), Ok(regs));
     }
 }

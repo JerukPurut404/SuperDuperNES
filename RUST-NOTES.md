@@ -949,3 +949,16 @@ ASSUMPTION:
 ASSUMPTION:
 - The table walk reads the channel registers as they stand at line 0 mid-line. If the core advances the table pointer during transfers, the decode will not match the core's values.
 - Indirect data addresses wrap at 16 bits within the bank. Not tested.
+
+## Multiply and divide unit
+
+- Where: `core/src/sysregs.rs`. `$4202` multiplicand; `$4203` multiplier (the write starts the multiply); `$4204/$4205` dividend; `$4206` divisor (the write starts the divide). Results: quotient in `$4214/$4215`; product or remainder in `$4216/$4217`.
+- Model: results are computed at the write that starts the operation. Early reads inside the hardware wait are not modelled.
+- Divide by zero: quotient `$FFFF`, remainder equal to the dividend.
+- Why it matters: the routine at `$00:CC14` reads the quotient from `$4214` and multiplies at `$4202/$4203`. Without the unit those reads returned open bus.
+- SREG chunk grows by 7 bytes (`mul_a`, `dividend`, `quotient`, `product_or_remainder`). `STATE_VERSION` 18 to 19.
+- Tests: eight in `sysregs.rs`; `tests/test_mul_div.py` (two).
+
+ASSUMPTION:
+- Results are computed at the write. The 8-cycle multiply and 16-cycle divide waits are not modelled, so early reads inside the wait are unverified.
+- Divide by zero gives quotient `$FFFF` and remainder equal to the dividend.
