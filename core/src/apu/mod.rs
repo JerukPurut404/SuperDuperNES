@@ -204,6 +204,10 @@ impl Apu {
     pub fn spc_cycles(&self) -> u64 {
         self.ran
     }
+    /// SPC700 registers as of the last catch-up. Debugging only: changes nothing.
+    pub fn spc_registers(&self) -> &Spc700 {
+        &self.cpu
+    }
 
     /// CPU read of port `index` (0 to 3, the offset from $2140).
     /// Catches the SPC700 up to `now` first.

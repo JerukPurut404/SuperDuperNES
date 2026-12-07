@@ -269,6 +269,19 @@ impl PyMachine {
     fn apu_spc_cycles(&self) -> u64 {
         self.inner.bus.apu.spc_cycles()
     }
+    /// SPC700 registers as of the last catch-up. Read-only; does not advance the SPC.
+    fn apu_spc_regs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.inner.bus.apu.spc_registers();
+        let d = PyDict::new_bound(py);
+        d.set_item("a", r.a)?;
+        d.set_item("x", r.x)?;
+        d.set_item("y", r.y)?;
+        d.set_item("sp", r.sp)?;
+        d.set_item("pc", r.pc)?;
+        d.set_item("psw", r.psw)?;
+        d.set_item("halted", r.halted)?;
+        Ok(d)
+    }
 
     /// Drains queued stereo output as planar little-endian i16: all left
     /// samples, then all right samples. 32 kHz; 4 bytes per frame.

@@ -1081,3 +1081,9 @@ Open:
 - `core/src/cpu/access.rs` line 74 still calls `lorom::access_cycles`. It differs from the HiROM timing only for banks `$F0–$FD` (lower half). Switch to `bus.map_kind()` once the file is pasted.
 - Super Bomberman 2 (USA) trace not yet re-run after this milestone.
 - README Known gaps: add HiROM status after the trace.
+
+## Debug: SPC700 register accessor
+
+`Apu::spc_registers()` and `Machine.apu_spc_regs()` return the SPC700 registers as of the last catch-up. They are read-only and debug-only: they change no emulation state. Used by `scripts/spc_ipl_reentry.py`.
+
+ASSUMPTION: none.
