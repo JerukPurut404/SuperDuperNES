@@ -962,3 +962,20 @@ ASSUMPTION:
 ASSUMPTION:
 - Results are computed at the write. The 8-cycle multiply and 16-cycle divide waits are not modelled, so early reads inside the wait are unverified.
 - Divide by zero gives quotient `$FFFF` and remainder equal to the dividend.
+
+## Reference findings (snes9x source, relayed by the user; not hardware evidence)
+
+- HDMA: the entry for line N+1 is read during line N's H-blank. Matches our prefetch at dot 274.
+- Zero count: the channel is cleared in the same event. Our core skips the H-blank after line 223, so this does not match yet.
+- `$2126/$2127` written mid-line: the current line renders with the old values; the new value applies from the next rendered line. Exact `FLUSH_REDRAW` condition not checked.
+- Divider: results are immediate on the `$4206` write in the reference, which matches our model.
+
+ASSUMPTION: these are behaviour observations from one emulator's source. Timing against hardware is unverified.
+
+## HDMA terminator at line 223
+- Change: `frame.rs` runs the H-blank HDMA step on line 223 too (`usize::from(line) < FB_HEIGHT`). That step reads the entry for line 224, so the zero terminator clears the channel, as in the reference.
+- Test: `hdma_terminator_is_read_at_the_h_blank_of_line_223`. It waits for the frame boundary before timing, because line 0 starts there.
+- Fact from `start_video` and the probe: `start_video` schedules the first scanline event at the next line boundary. `hdma_init` runs only at line 0, the frame boundary, so the channel table is first read there. The test waits for that boundary before timing.
+- Test errors found while fixing (both in the test, not the emulator): (1) the first versions timed from the moment `start_video` was called, so every check ran before line 0. A probe showed `hdma_running` at 0 on every line, with `table_addr` at 0. (2) The first draft used repeat entries (`$F0`). A repeat entry reads a data byte per line, so a 112-line block needs 112 bytes. The test now uses hold entries (`$70`, bit 7 clear).
+- ASSUMPTION: if a table held data for line 224, that transfer would run in V-blank. Not tested.
+- Tool note: `window_code.py` prints master clocks within the line (0 to 1363), not dots. Divide by 4 for dots. Calls to the window routine are about 1,790 master clocks apart.

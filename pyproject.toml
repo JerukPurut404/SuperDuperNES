@@ -19,3 +19,4 @@ module-name = "sdnes"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+filterwarnings = ["ignore:Using SDL2 binaries:UserWarning"]
