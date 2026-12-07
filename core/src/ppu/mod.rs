@@ -76,6 +76,10 @@ pub struct Ppu {
     m7b: i8,
     /// Set by frame events: true from V-blank start until line 0.
     in_vblank: bool,
+    /// STAT77 bit 6: more than 32 sprites on a line. Frame state.
+    range_over: bool,
+    /// STAT77 bit 7: more than 34 eight-pixel slices on a line. Frame state.
+    time_over: bool,
     /// BG1HOFS..BG4VOFS, each combined from two writes into 10 bits.
     scroll: [u16; SCROLL_REGS],
     /// Low byte waiting for its high byte, one slot per scroll register.
@@ -108,6 +112,8 @@ impl Default for Ppu {
             m7a: 0,
             m7b: 0,
             in_vblank: false,
+            range_over: false,
+            time_over: false,
             scroll: [0; SCROLL_REGS],
             scroll_low: [None; SCROLL_REGS],
             fb: vec![0; render::FB_BYTES],
@@ -353,6 +359,8 @@ impl Ppu {
         w.put_u16(self.m7a as u16);
         w.put_u8(self.m7b as u8);
         w.put_bool(self.in_vblank);
+        w.put_bool(self.range_over);
+        w.put_bool(self.time_over);
         for (value, low) in self.scroll.iter().zip(self.scroll_low.iter()) {
             w.put_u16(*value);
             put_opt(w, *low);
@@ -382,6 +390,8 @@ impl Ppu {
         ppu.m7a = r.get_u16()? as i16;
         ppu.m7b = r.get_u8()? as i8;
         ppu.in_vblank = r.get_bool()?;
+        ppu.range_over = r.get_bool()?;
+        ppu.time_over = r.get_bool()?;
         for (value, low) in ppu.scroll.iter_mut().zip(ppu.scroll_low.iter_mut()) {
             *value = r.get_u16()?;
             *low = get_opt(r)?;

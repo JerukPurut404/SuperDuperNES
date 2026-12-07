@@ -316,6 +316,11 @@ impl Ppu {
     /// Frame event: true at V-blank start, false at line 0.
     pub fn set_in_vblank(&mut self, on: bool) {
         self.in_vblank = on;
+        if !on {
+            // V-blank has ended. Start this frame's overflow flags afresh.
+            self.range_over = false;
+            self.time_over = false;
+        }
     }
 
     /// Draws one visible line into its framebuffer row.
@@ -350,6 +355,11 @@ impl Ppu {
         // disjoint, so the compiler lets them coexist.
         let vram = self.vram.as_slice();
         let oam = self.oam.as_slice();
+        // Overflow flags are frame state (STAT77). They are set for every
+        // visible line, before the forced-blank and mode checks below.
+        let listed = sprites::sprites_on_line(oam, sprites::size_select(obsel), line);
+        self.range_over |= listed.range_over;
+        self.time_over |= listed.time_over;
         let cgram = &self.cgram;
         let row = line * FB_WIDTH * 2;
         let fb = &mut self.fb[row..row + FB_WIDTH * 2];
@@ -363,7 +373,6 @@ impl Ppu {
             return;
         }
 
-        let listed = sprites::sprites_on_line(oam, sprites::size_select(obsel), line);
         let obj = obj_line_pixels(oam, vram, obsel, line, &listed);
 
         let sub_layers = colour::subscreen_layers_on(cgwsel);
@@ -1039,5 +1048,66 @@ mod tests {
         p.write(INIDISP, 0x8F);
         p.render_line(0);
         assert_eq!(pixel(&p, 10, 0), 0);
+    }
+    #[test]
+    fn range_flag_is_set_by_a_33rd_sprite_and_cleared_when_vblank_ends() {
+        // Power-on OAM is all zero, so all 128 sprites sit at Y=0 and cover line 0.
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x0F);
+        p.render_line(0);
+        assert!(p.range_over);
+        assert!(!p.time_over);
+        p.set_in_vblank(true);
+        assert!(p.range_over, "flags hold through V-blank");
+        p.set_in_vblank(false);
+        assert!(
+            !p.range_over && !p.time_over,
+            "flags clear when V-blank ends"
+        );
+    }
+
+    #[test]
+    fn time_flag_is_set_by_the_eighteenth_large_sprite_on_a_line() {
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x0F);
+        {
+            let oam = p.oam.bytes_mut();
+            for index in 0..128 {
+                if index < 18 {
+                    oam[0x200 + index / 4] |= 2 << ((index % 4) * 2);
+                } else {
+                    oam[index * 4 + 1] = 100;
+                }
+            }
+        }
+        p.render_line(0);
+        assert!(p.time_over);
+        assert!(!p.range_over);
+    }
+
+    #[test]
+    fn overflow_flags_are_set_on_forced_blank_lines() {
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x8F);
+        p.render_line(0);
+        assert!(p.range_over);
+        assert_eq!(pixel(&p, 10, 0), 0);
+    }
+
+    #[test]
+    fn overflow_flags_round_trip_through_the_state() {
+        use crate::state::{StateReader, StateWriter};
+        let p = Ppu {
+            range_over: true,
+            time_over: true,
+            ..Ppu::default()
+        };
+        let mut w = StateWriter::new();
+        p.save(&mut w);
+        let mut r = StateReader::new(w.into_bytes());
+        let Ok(q) = Ppu::parse(&mut r) else {
+            panic!("parse failed");
+        };
+        assert!(q.range_over && q.time_over);
     }
 }

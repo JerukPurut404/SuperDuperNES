@@ -1033,3 +1033,16 @@ Tests: nine in `core/src/ppu/sprites.rs`, all ROM-free.
 - ASSUMPTION: sprite row = (line - Y) mod 256. The line limit keeps only sprites whose row is inside their height.
 - Palette index 0 is transparent for sprites.
 - Tests added: 8 (the sprite tests in render.rs).
+
+## Milestone 7e part 2b-ii: overflow flags as frame state
+
+- STAT77 bit 6 (range over: more than 32 sprites on a line) and bit 7 (time over: more than 34 eight-pixel slices on a line) are frame state. They are two bools in `Ppu` (`range_over`, `time_over`), saved in the PPU chunk. `STATE_VERSION` goes from 19 to 20.
+- `render_line` sets them from `sprites::sprites_on_line` for every visible line, before the forced-blank and non-mode-1 returns. regs.txt says the flags are set whether or not OBJs are enabled.
+- ASSUMPTION: the flags are also set on forced-blank lines (regs.txt wording, not confirmed on hardware).
+- `set_in_vblank(false)`, called from `frame.rs` at line 0, clears both flags. They hold through V-blank.
+- The `$213E` read is not wired in this step. Bits 5-0 (open bus and version) are unresolved; see the 2a correction block.
+- Not modelled yet: OAM priority rotation (`$2103` bit 7). Only bit 0 of `$2103` is read.
+- ASSUMPTION carried from 2a: `MAX_PER_LINE = 32` and `MAX_SLICES = 34`.
+- Tests added: 4 (range and time flags, forced-blank flags, save/parse round trip).
+- Deviation from the plan (2b-i notes, appended here): the sprite colour-math helper is `math_enabled_for_source` in `render.rs`. `colour.rs` is unchanged in this step.
+- Play-test (user, Super Mario World, working tree with 2b-i and 2b-ii): Mario, coins and the Nintendo logo draw. The sprite Y top-line ASSUMPTION is not yet checked against a measured comparison (plan step 8).
