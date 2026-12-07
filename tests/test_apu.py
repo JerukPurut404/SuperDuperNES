@@ -60,6 +60,14 @@ def wait_for_signature(m):
     wait_for(m, 1, 0xBB)
 
 
+def settle(m):
+    """Let the SPC finish the store that follows its last echo. Each port read
+    catches the SPC up, so these polls run it forward."""
+    for _ in range(10):
+        m.idle(STEP)
+        m.read(0x2140)
+
+
 def upload_block(m, kick, dest, data):
     """CPU side of one block of the boot protocol. Returns the next kick."""
     send(m, 2, dest & 0xFF)
@@ -73,8 +81,8 @@ def upload_block(m, kick, dest, data):
         send(m, 0, index)
         wait_for(m, 0, index)
         index = (index + 1) & 0xFF
+    settle(m)
     return ((index + 1) & 0xFF) | 1
-
 
 def send_entry(m, kick, entry):
     """CPU side of the entry step: flag 0, then the kick."""

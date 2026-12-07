@@ -1087,3 +1087,52 @@ Open:
 `Apu::spc_registers()` and `Machine.apu_spc_regs()` return the SPC700 registers as of the last catch-up. They are read-only and debug-only: they change no emulation state. Used by `scripts/spc_ipl_reentry.py`.
 
 ASSUMPTION: none.
+
+## IPL protocol rewrite (follow-up to A3)
+
+### What changed
+- `core/src/apu/ipl.rs` is rewritten. The routine is 62 bytes at `$FFC0-$FFFD`, plus the reset vector `C0 FF`. CLRP is kept at `$FFC0`.
+- The old routine indexed from flag - 1 and fell back into block setup in the middle of a block. That was the root of the handshake fault.
+- The new routine reads each header once. It treats the flag as a boolean: 0 is an entry, nonzero is data. Each data block starts its counter at 0 and waits for port 0 to hold 0 before the first byte.
+- Within a block, the routine never returns to header reading.
+
+### Withdrawn claims
+- The `$01` flag rule (an ASSUMPTION that a block flag must be `$01`) is withdrawn. Any nonzero flag is data.
+- The `(last index + 2) | 1` block-end kick is withdrawn as an exact value. The block ends on a window instead (below).
+- The PSW claim that entry is `$02` only when V and H were clear is withdrawn. The tests check Z, N and P, and the registers, not the whole PSW.
+
+### Protocol rules
+1. Announce: the IPL writes `$AA` to port 0 and `$BB` to port 1, then waits for exactly `$CC` on port 0. Other values are ignored. This happens once.
+2. Header: the CPU writes the destination low byte to port 2, the high byte to port 3, the flag to port 1, then the kick to port 0. The IPL reads them and echoes the kick on port 0.
+3. Entry (flag 0): the IPL jumps to the destination with A = X = Y = 0 and SP = `$EF`. N = 0 and Z = 1 come from the `MOV X,A` that tests the flag.
+4. Data (flag nonzero): the counter Y starts at 0. The IPL waits until port 0 holds 0.
+5. Each byte, in reference order: when port 0 equals Y, read port 1, echo Y on port 0, store the byte at destination + Y, then increment Y. Y wraps at 256 and the page in `$01` advances.
+6. Block end: `CMP Y,$F4` gives N = 1 when port 0 is 1 to 128 ahead of Y, modulo 256. The IPL then reads the next header.
+7. Port 0 behind Y (1 to 127 behind) gives N = 0, and the IPL keeps waiting. This is not an error.
+
+### Echo-before-store order
+The echo of index k is visible on port 0 before the store to `dest + k` has run. The CPU side must let the SPC run after its last echo before it reads RAM. The Rust test helper `upload_block` does this with `run_for(10)`. The Python helper `upload_block` does it with `settle(m)`. Without this, the last byte of a block reads back as zero. This is a test-side requirement. The routine itself is correct.
+
+### Test changes (spec corrections)
+- `upload_block` takes a flag argument. `send_entry` is replaced by `send_header`, which waits for the echo of the kick.
+- The old `DEC Y` and `(last + 2) | 1` tests are replaced.
+- New tests: `only_cc_starts_a_header`; `a_flag_other_than_one_is_data_and_stores_from_counter_zero`; `a_counter_behind_y_keeps_waiting_and_stores_nothing`; `a_kick_128_ahead_of_y_ends_the_block`; `a_kick_129_ahead_of_y_keeps_waiting`.
+- Kept: `reset_vector_points_at_the_routine`, `zero_fill_clears_low_ram_but_not_address_zero`, `the_index_wraps_and_the_page_advances`.
+- The Rust count goes from 513 to 518, which is the five new tests. The Python count stays at 121.
+- Backing for these changes is the relayed snes9x IPL behaviour: the block-setup reads, the byte loop's read-echo-store order, and the two `bpl` exit checks on `Y - port 0`.
+
+### PSW reset (spec correction, pending)
+The relayed snes9x reset table gives PSW `$02` (Z set). This core resets PSW to `$00`. The IPL no longer depends on the reset PSW. The core change is not in this commit and will go in a separate commit with its own notes entry.
+
+### ASSUMPTIONs
+- `8F` takes its immediate byte first, then its direct-page byte. The relayed `8f aa f4` supports this, and `spc700.rs` decodes it that way.
+- The block end is decided by one read of port 0 at `$FFE9`. The reference re-reads port 0 at `$FFEB` before deciding. The two differ only if port 0 changes between the reads. Not tested.
+- The behind-by-128 case has N = 1, so it reads as a block end, the same as ahead by 128. The reference's exact rule for this case is not verified. The window is treated as 1 to 128 ahead.
+- Entry carry is whatever the last compare left. CLRP clears P at the start.
+- The routine needs at least one byte in each data block. A zero-length block would wait forever for counter 0.
+
+### Not verified
+- The hardware handshake. The unit tests cover the protocol, not Super Bomberman 2. Hardware status is checked next with `apu_handshake_log`.
+- `audio_dropped` and the sprite Y question remain open.
+
+Verification: `cargo test -p sdnes-core` 518 passed; `python -m pytest -q` 121 passed.
