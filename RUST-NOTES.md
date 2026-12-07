@@ -921,3 +921,19 @@ ASSUMPTION:
 - A/B at frame 400: CGWSEL $02 (math always) gives a clear sky with no box. CGWSEL $12 gives the box. The box comes from the math window, not from the sky layer.
 - Window values on lines 118-119, 128-129 and 165-166 are WH0=$00, WH1=$FF, a full-width window on those rows. The stripes probably come from these rows. Source of the writes not yet checked (HDMA or CPU).
 - OPEN: CGWSEL bits 5-4. The supplied reference reads 1 as "math inside the math window". Another documentation reading calls these bits "prevent colour math", which reverses the regions. The test `test_fixed_colour_shows_only_inside_the_window` encodes the supplied reading and may need reversing. Needs a second source.
+
+## 7f follow-up: window selector, tall maps, CGWSEL region check
+- Code in 2f58b13, README in 2080442.
+- Spec correction: window selector bits are enable (bit 1) and invert (bit 0). 0 and 1 disable, 2 inside, 3 outside. The 7f notes had 1 as inside and 2 as outside, so the math window was inverted. Tests: `math_window_area_follows_the_selector_bits`, `two_windows_combine_with_wobjlog` ($A0), `fixed_colour_adds_to_the_backdrop_only_inside_the_math_window`, and `tests/test_colour_math.py`.
+- Fix: a 32x64 BG map places its lower screen at +$800 for each screen column. Test: `tall_map_puts_the_second_row_at_0x800`.
+- CGWSEL bits 5-4 (prevent colour math) and bits 7-6 (clip to black) are confirmed as regions by a second source: math is prevented outside the math window for bits 5-4 = 1, so math applies inside, and clipping applies outside for bits 7-6 = 1. The second source names the regions but gives no numbers.
+- Also confirmed by the second source: colour math is not halved when the colour is clipped; the fixed colour is the subscreen backdrop; WOBJLOG bits 3-2 are the colour window's logic; WOBJSEL bits 7-4 are the colour window areas; CGADSUB bit 7 is subtract and bit 6 is half.
+- Play test, frame 400: CGWSEL $02 (math always) gives a clear sky with no box. CGWSEL $12 gives the box. The sky is BG2 on the subscreen, added to the backdrop.
+- Window values WH0=$00 WH1=$FF on lines 118-119, 128-129 and 165-166 at frames 400 and 600. Other lines keep WH0=$3E WH1=$C2.
+- Trace tool error: /tmp/dma_trace.py read $420B and $420C through peek(). Both are write-only, so the reads return open bus. The MDMAEN and HDMAEN columns, the "still set" lines, the "first HDMA" enable decisions and the per-channel line ranges from that run are invalid. Do not use them.
+- Core state: `dma.hdmaen` holds the last $420C write, and `dma.hdma_running` is set from `hdmaen` at frame start (hdma.rs line 32). The trace needs a read-only accessor for these.
+- Hypothesis, unconfirmed: ch7 (ctl $41, indirect, dest $2126, mode 1) matches the window writes. Enablement is not yet shown.
+- OPEN: why the window stays at x 62-194 on most lines.
+ASSUMPTION:
+- Numeric encodings of CGWSEL bits 5-4 and 7-6 (0 never, 1 outside, 2 inside, 3 always for clipping; the same for prevention, as the earlier reference gave for math). The second source gives regions only.
+- Window logic and screen order: as in the earlier 7f and follow-up notes.
