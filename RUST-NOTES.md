@@ -1010,3 +1010,17 @@ Tests: nine in `core/src/ppu/sprites.rs`, all ROM-free.
 - OBJ palettes 4-7 may take colour math (from the FullSNES excerpt). Part 2 needs a source ID for these pixels.
 - OBJ palette base in CGRAM (128 + palette * 16) is ASSUMPTION; the excerpts do not state it.
 - Name base and gap formulas: see the resolved entry above.
+## Milestone 7e part 2a: sprite line limits and tile addressing
+- ASSUMPTION: the per-line candidates are the first 32 in-range sprites in OAM order. Sprites off the left or right edge still count toward the range limit.
+- ASSUMPTION: the time limit is 34 eight-pixel slices (width / 8 per sprite). The first sprite that does not fit sets the time flag, and every later sprite on that line is dropped.
+- The range flag still reports a 33rd in-range sprite after the time flag is set. STAT77 bit 6 is range over; bit 7 is time over (spec excerpt).
+- Flags are computed per line and stored in part 2b. The $213E read is not wired in that step, because bits 5-0 of STAT77 (open bus and version) are not in the excerpts.
+- ASSUMPTION: 16x16 and larger sprites step through 8x8 parts across the 16-tile row. The step wraps inside that row and keeps bit 8.
+- ASSUMPTION: flips apply over the whole sprite before the split into parts.
+- ASSUMPTION: the name base is bits 2-0 in 16 KB steps, and the address wraps at 64 KB of VRAM.
+- ASSUMPTION: the name gap is linear, nn << 13 from bits 4-3, added after tile 0FFh. The excerpt gives "8K-byte steps". The value for nn = 3 is not checked by play-test.
+- Tests added: 9 (sprites.rs).
+## Milestone 7e part 2a: correction to the overflow flag timing
+- Correction: STAT77 bits 6 and 7 are not per line. They are set during the frame and stay set until the end of V-blank (regs.txt wording, from the excerpt). The earlier plan to reset them at line 0 is replaced: part 2b keeps them as frame state and clears them when V-blank ends.
+- ASSUMPTION: the flags are set whether or not OBJs are enabled and whether or not the screen is forced blank, as the excerpt says.
+- Open: wiring $213E reads. The existing test expects $213E to read as open bus. Changing that test needs a spec-backed reason, and bits 5-0 (open bus and version) must be settled first. Not in part 2b.

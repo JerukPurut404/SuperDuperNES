@@ -1,8 +1,9 @@
-//! Sprite (OBJ) decoding and line coverage (milestone 7e, part 1).
+//! Sprite (OBJ) decoding, line selection and tile addressing (milestone 7e).
 //!
-//! This part decodes OAM entries and works out which screen lines each sprite
-//! covers. It draws nothing yet. Drawing, sprite priority and the per-line
-//! limits come in part 2.
+//! Part 1 decoded OAM and worked out which lines a sprite covers. Part 2a adds
+//! the per-line selection with its limits, the tile addressing from OBSEL, and
+//! the flip arithmetic. These are pure functions over OAM bytes and register
+//! values. Reading sprite pixels and drawing them is in `render.rs` (part 2b).
 //!
 //! Every rule marked ASSUMPTION is also listed in RUST-NOTES.md.
 
@@ -10,6 +11,11 @@
 pub const SPRITE_COUNT: usize = 128;
 /// The high table starts after the 512-byte low table.
 const HIGH_TABLE: usize = 0x200;
+/// Sprites that may be drawn on one line (range limit). ASSUMPTION: the first
+/// 32 in range, in OAM order, are the candidates.
+pub const MAX_PER_LINE: usize = 32;
+/// Eight-pixel slices that may be drawn on one line (time limit). ASSUMPTION.
+pub const MAX_SLICES: usize = 34;
 
 /// (small, large) width and height in pixels for each OBSEL size select
 /// (bits 7-5). Two excerpts agree: Anomie's regs.txt and FullSNES.
@@ -84,6 +90,103 @@ pub fn row_on_line(sprite: &Sprite, select: u8, line: usize) -> Option<usize> {
     (row < height).then_some(row)
 }
 
+/// The sprites kept for one line, in OAM order, and the two overflow flags
+/// (STAT77 bit 6 and bit 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineSprites {
+    /// OAM indices of the kept sprites. Only the first `count` are valid.
+    pub indices: [u8; MAX_PER_LINE],
+    pub count: usize,
+    /// True when a 33rd sprite is in range (STAT77 bit 6).
+    pub range_over: bool,
+    /// True when a sprite was dropped for the slice limit (STAT77 bit 7).
+    pub time_over: bool,
+}
+
+/// Works out which sprites are kept on `line` and which overflow flags it sets.
+///
+/// Sprites are visited in OAM order. Every sprite in range counts toward the
+/// range limit, whatever its X position (ASSUMPTION). A kept sprite must also
+/// fit in the slice budget. The first sprite that does not fit sets the time
+/// flag, and every later sprite on the line is dropped too (ASSUMPTION).
+pub fn sprites_on_line(oam: &[u8], select: u8, line: usize) -> LineSprites {
+    let mut out = LineSprites {
+        indices: [0; MAX_PER_LINE],
+        count: 0,
+        range_over: false,
+        time_over: false,
+    };
+    let mut in_range = 0;
+    let mut slices = 0;
+    for index in 0..SPRITE_COUNT {
+        let sprite = decode(oam, index);
+        if row_on_line(&sprite, select, line).is_none() {
+            continue;
+        }
+        if in_range == MAX_PER_LINE {
+            out.range_over = true;
+            break;
+        }
+        in_range += 1;
+        let (width, _) = size_of(select, sprite.large);
+        let cost = width / 8;
+        if out.time_over || slices + cost > MAX_SLICES {
+            out.time_over = true;
+            continue;
+        }
+        slices += cost;
+        out.indices[out.count] = index as u8;
+        out.count += 1;
+    }
+    out
+}
+
+/// Tile number of the 8x8 part at (`part_x`, `part_y`) of a sprite whose first
+/// tile is `tile`. Parts step across the 16-tile row and wrap inside it. Bit 8
+/// and the row of the first tile are kept. ASSUMPTION.
+pub fn part_tile(tile: u16, part_x: usize, part_y: usize) -> u16 {
+    let t = usize::from(tile & 0x1FF);
+    let col = ((t & 0x0F) + part_x) & 0x0F;
+    let row = (((t >> 4) & 0x0F) + part_y) & 0x0F;
+    (t & 0x100 | (row << 4) | col) as u16
+}
+
+/// VRAM byte address of OBJ tile `tile` (9 bits), from OBSEL ($2101).
+/// Bits 2-0 give the name base in 16 KB steps. Tiles 000h-0FFh start at the
+/// base. Tiles 100h-1FFh follow 8 KB later, plus the name gap from bits 4-3
+/// in 8 KB steps (linear, as the excerpt's "8K-byte steps" says). The result
+/// wraps in 64 KB of VRAM. ASSUMPTION for the wrap.
+pub fn tile_address(obsel: u8, tile: u16) -> usize {
+    let base = usize::from(obsel & 0x07) << 14;
+    let gap = usize::from((obsel >> 3) & 0x03) << 13;
+    let t = usize::from(tile & 0x1FF);
+    let offset = if t < 0x100 {
+        t * 32
+    } else {
+        0x2000 + gap + (t - 0x100) * 32
+    };
+    (base + offset) & 0xFFFF
+}
+
+/// Which 8x8 part of a sprite, and which pixel inside it, shows at an on-screen
+/// offset. `col` and `row` count from the sprite's top-left as drawn, in
+/// pixels. Flips apply over the whole sprite before the split into parts, so
+/// a flipped 16x16 sprite also reverses the order of its parts. ASSUMPTION.
+/// Returns (part_x, part_y, fine_x, fine_y).
+pub fn part_position(
+    hflip: bool,
+    vflip: bool,
+    width: usize,
+    height: usize,
+    col: usize,
+    row: usize,
+) -> (usize, usize, usize, usize) {
+    debug_assert!(col < width && row < height, "offset outside the sprite");
+    let col = if hflip { width - 1 - col } else { col };
+    let row = if vflip { height - 1 - row } else { row };
+    (col / 8, row / 8, col % 8, row % 8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +212,20 @@ mod tests {
             palette: 0,
             large,
         }
+    }
+
+    /// OAM with sprites 0..count on line 0 at the large size. Every other
+    /// sprite is off line 0.
+    fn large_on_line_zero(count: usize) -> Vec<u8> {
+        let mut oam = vec![0u8; OAM_LEN];
+        for index in 0..SPRITE_COUNT {
+            if index < count {
+                oam[HIGH_TABLE + index / 4] |= 0x02 << ((index % 4) * 2);
+            } else {
+                oam[index * 4 + 1] = 100;
+            }
+        }
+        oam
     }
 
     #[test]
@@ -216,5 +333,90 @@ mod tests {
         assert_eq!(row_on_line(&s, 0, 0), Some(6));
         assert_eq!(row_on_line(&s, 0, 9), Some(15));
         assert_eq!(row_on_line(&s, 0, 10), None);
+    }
+
+    #[test]
+    fn thirty_two_sprites_fill_a_line_and_a_thirty_third_sets_range_over() {
+        // Zeroed OAM puts every sprite at Y 0, so all 128 are in range on line
+        // 0. Small sprites cost one slice each, so 32 fit the time limit.
+        let oam = vec![0u8; OAM_LEN];
+        let line = sprites_on_line(&oam, 0, 0);
+        assert_eq!(line.count, MAX_PER_LINE);
+        assert_eq!(line.indices[0], 0);
+        assert_eq!(line.indices[31], 31);
+        assert!(line.range_over);
+        assert!(!line.time_over);
+    }
+
+    #[test]
+    fn off_line_sprites_do_not_count_toward_the_range_limit() {
+        // Sprites 10-41 are on line 0, which is exactly 32. Every other sprite
+        // is off line 0.
+        let mut oam = vec![0u8; OAM_LEN];
+        for index in 0..SPRITE_COUNT {
+            let on_line = (10..42).contains(&index);
+            oam[index * 4 + 1] = if on_line { 0 } else { 100 };
+        }
+        let line = sprites_on_line(&oam, 0, 0);
+        assert_eq!(line.count, MAX_PER_LINE);
+        assert_eq!(line.indices[0], 10);
+        assert!(!line.range_over);
+    }
+
+    #[test]
+    fn slice_limit_keeps_34_slices_and_sets_time_over_on_the_next() {
+        // Large sprites are two slices wide: 17 of them use all 34 slices.
+        let fits = sprites_on_line(&large_on_line_zero(17), 0, 0);
+        assert_eq!(fits.count, 17);
+        assert!(!fits.time_over);
+        let over = sprites_on_line(&large_on_line_zero(18), 0, 0);
+        assert_eq!(over.count, 17);
+        assert!(over.time_over);
+        assert!(!over.range_over);
+    }
+
+    #[test]
+    fn part_tile_steps_across_columns_and_rows() {
+        assert_eq!(part_tile(0x001, 1, 0), 0x002);
+        assert_eq!(part_tile(0x001, 0, 1), 0x011);
+        assert_eq!(part_tile(0x101, 1, 1), 0x112);
+    }
+
+    #[test]
+    fn part_tile_wraps_inside_its_sixteen_tile_row() {
+        // Column 15 plus one wraps to column 0 of the same row.
+        assert_eq!(part_tile(0x00F, 1, 0), 0x000);
+        // Row 15 plus one wraps to row 0 and keeps bit 8.
+        assert_eq!(part_tile(0x1F0, 0, 1), 0x100);
+    }
+
+    #[test]
+    fn tile_address_splits_at_tile_100() {
+        assert_eq!(tile_address(0x00, 0x000), 0x0000);
+        assert_eq!(tile_address(0x00, 0x001), 0x0020);
+        assert_eq!(tile_address(0x00, 0x0FF), 0x1FE0);
+        assert_eq!(tile_address(0x00, 0x100), 0x2000);
+    }
+
+    #[test]
+    fn name_gap_moves_tiles_100_and_up() {
+        // Base 1 (16 KB), gap 1 (8 KB).
+        assert_eq!(tile_address(0x09, 0x0FF), 0x4000 + 0x1FE0);
+        assert_eq!(tile_address(0x09, 0x100), 0x4000 + 0x2000 + 0x2000);
+    }
+
+    #[test]
+    fn name_base_wraps_in_64_kb_of_vram() {
+        assert_eq!(tile_address(0x04, 0x000), 0x0000);
+        assert_eq!(tile_address(0x05, 0x000), 0x4000);
+    }
+
+    #[test]
+    fn part_position_applies_flips_over_the_whole_sprite() {
+        assert_eq!(part_position(false, false, 16, 16, 0, 0), (0, 0, 0, 0));
+        // Horizontal flip: on-screen column 0 is column 15 of the pattern.
+        assert_eq!(part_position(true, false, 16, 16, 0, 0), (1, 0, 7, 0));
+        // Vertical flip on a 16x32 sprite: row 0 is row 31, in part 3.
+        assert_eq!(part_position(false, true, 16, 32, 0, 0), (0, 3, 0, 7));
     }
 }
