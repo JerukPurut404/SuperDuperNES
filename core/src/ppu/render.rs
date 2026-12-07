@@ -1,20 +1,21 @@
-//! Background rendering and the framebuffer (milestones 7c and 7f).
+//! Background and sprite rendering, and the framebuffer (milestones 7c, 7e, 7f).
 //!
 //! Scope: BG mode 1 on three layers, 8x8 and 16x16 tiles, per-tile flips and
 //! priority, the BG3-on-top bit, INIDISP brightness, forced blank, the TM and
-//! TS layer enables, and colour math (see `colour.rs`) on the backdrop and BG
-//! layers, limited to the math window. Other modes draw the backdrop, unblended,
-//! until later milestones add them. Sprites, BG/OBJ windows, mosaic, mode 7 and
-//! hi-res are not modelled.
+//! TS layer enables, and colour math (see `colour.rs`) on the backdrop, BG and
+//! sprite layers, limited to the math window. Sprites are drawn in mode 1 only
+//! (milestone 7e part 2b). Other modes draw the backdrop, unblended, until later
+//! milestones add them. BG/OBJ windows, mosaic, mode 7 and hi-res are not
+//! modelled.
 //!
 //! A line is drawn when its scanline-start event fires, from register and VRAM
 //! state at that moment, so writes made partway through a line show on the next
 //! line. ASSUMPTION: hardware latches some registers partway into the line.
 //!
 //! The layout facts this file relies on (tilemap entry bits, BGnSC and BGnNBA
-//! units, BGMODE bit positions, 4bpp plane order, mode 1 priority order) are
-//! from memory. Each is listed as ASSUMPTION in RUST-NOTES.md until checked
-//! against a second source.
+//! units, BGMODE bit positions, 4bpp plane order, mode 1 priority order, sprite
+//! palette base) are from memory or a single source. Each is listed as
+//! ASSUMPTION in RUST-NOTES.md until checked against a second source.
 
 use super::*;
 
@@ -24,11 +25,15 @@ const BG2SC: u16 = 0x2108;
 const BG3SC: u16 = 0x2109;
 const BG12NBA: u16 = 0x210B;
 const BG34NBA: u16 = 0x210C;
+const OBSEL: u16 = 0x2101;
 
-/// TM bits 0-2 enable BG1-BG3 on the main screen.
+/// TM bits 0-2 enable BG1-BG3 on the main screen; bit 4 enables sprites.
 const MAIN_SCREEN_ENABLE: u16 = 0x212C;
-/// TS bits 0-2 enable BG1-BG3 on the subscreen, used by colour math.
+/// TS bits 0-2 enable BG1-BG3 on the subscreen, used by colour math; bit 4
+/// enables sprites there.
 const SUB_SCREEN_ENABLE: u16 = 0x212D;
+/// Sprite layer bit in TM and TS.
+const OBJ_LAYER: u8 = 0x10;
 
 /// BGMODE bit 3 puts BG3 in front in mode 1. ASSUMPTION.
 const BGMODE_BG3_TOP: u8 = 0x08;
@@ -47,25 +52,41 @@ pub const FB_WIDTH: usize = 256;
 pub const FB_HEIGHT: usize = 224;
 pub const FB_BYTES: usize = FB_WIDTH * FB_HEIGHT * 2;
 
-/// Mode 1 front-to-back order with BG3 behind: (layer, high priority).
-/// Sprites will interleave in 7e. ASSUMPTION.
-const ORDER_NORMAL: [(usize, bool); 6] = [
-    (0, true),
-    (1, true),
-    (0, false),
-    (1, false),
-    (2, true),
-    (2, false),
+/// One step of the front-to-back order: a background layer at one priority
+/// bit, or sprites at one OAM priority (0-3).
+#[derive(Clone, Copy)]
+enum Step {
+    Bg(usize, bool),
+    Obj(u8),
+}
+
+/// Mode 1 front-to-back order with BG3 behind. From the regs.txt chart.
+/// ASSUMPTION: one source.
+const ORDER_NORMAL: [Step; 10] = [
+    Step::Obj(3),
+    Step::Bg(0, true),
+    Step::Bg(1, true),
+    Step::Obj(2),
+    Step::Bg(0, false),
+    Step::Bg(1, false),
+    Step::Obj(1),
+    Step::Bg(2, true),
+    Step::Obj(0),
+    Step::Bg(2, false),
 ];
 
-/// The same order with BG3 in front (BGMODE bit 3). ASSUMPTION.
-const ORDER_BG3_TOP: [(usize, bool); 6] = [
-    (2, true),
-    (0, true),
-    (1, true),
-    (0, false),
-    (1, false),
-    (2, false),
+/// The same chart with BG3 in front (BGMODE bit 3). ASSUMPTION: one source.
+const ORDER_BG3_TOP: [Step; 10] = [
+    Step::Bg(2, true),
+    Step::Obj(3),
+    Step::Bg(0, true),
+    Step::Bg(1, true),
+    Step::Obj(2),
+    Step::Bg(0, false),
+    Step::Bg(1, false),
+    Step::Obj(1),
+    Step::Obj(0),
+    Step::Bg(2, false),
 ];
 
 /// Per-layer setup, copied from the registers once per line.
@@ -132,6 +153,22 @@ impl Layer {
     }
 }
 
+/// One opaque sprite pixel: CGRAM index, OAM priority and palette.
+#[derive(Clone, Copy)]
+struct ObjPixel {
+    index: u8,
+    priority: u8,
+    palette: u8,
+}
+
+/// Which layer supplied a pixel, for colour math.
+#[derive(Clone, Copy)]
+enum Source {
+    Backdrop,
+    Bg(usize),
+    Obj(u8),
+}
+
 /// Word at a VRAM byte address. Wraps at 64 KB.
 fn vram_word(vram: &[u8], addr: usize) -> u16 {
     let low = u16::from(vram[addr & 0xFFFF]);
@@ -188,21 +225,85 @@ fn fill_row(fb: &mut [u8], word: u16) {
 }
 
 /// The front-most opaque pixel among the layers enabled in `mask`, as
-/// (layer, colour index). `order` runs front to back.
+/// (source, CGRAM index). `order` runs front to back. `obj` is the winning
+/// sprite pixel of this column, if any.
 fn front_pixel(
     raw: &[Option<(u8, bool)>; 3],
-    order: &[(usize, bool); 6],
+    obj: Option<ObjPixel>,
+    order: &[Step; 10],
     mask: u8,
-) -> Option<(usize, u8)> {
-    order.iter().find_map(|&(layer, high)| {
-        if ((mask >> layer) & 1) == 0 {
-            return None;
+) -> Option<(Source, u8)> {
+    order.iter().find_map(|&step| match step {
+        Step::Bg(layer, high) => {
+            if ((mask >> layer) & 1) == 0 {
+                return None;
+            }
+            match raw[layer] {
+                Some((index, priority)) if priority == high => Some((Source::Bg(layer), index)),
+                _ => None,
+            }
         }
-        match raw[layer] {
-            Some((index, priority)) if priority == high => Some((layer, index)),
-            _ => None,
+        Step::Obj(priority) => {
+            if (mask & OBJ_LAYER) == 0 {
+                return None;
+            }
+            obj.filter(|pixel| pixel.priority == priority)
+                .map(|pixel| (Source::Obj(pixel.palette), pixel.index))
         }
     })
+}
+
+/// Colour math for one source. Sprites take part only with palettes 4-7 and
+/// CGADSUB bit 4 set. The excerpt's note on palettes 4-7 is a single source.
+/// ASSUMPTION.
+fn math_enabled_for_source(cgadsub: u8, source: Source) -> bool {
+    match source {
+        Source::Backdrop => colour::math_enabled_for(cgadsub, None),
+        Source::Bg(layer) => colour::math_enabled_for(cgadsub, Some(layer)),
+        Source::Obj(palette) => palette >= 4 && colour::math_enabled_for(cgadsub, Some(4)),
+    }
+}
+
+/// Sprite pixels for one line. The lowest OAM index with an opaque pixel wins
+/// each column. `listed` holds the sprites the line limits kept, in OAM order.
+/// ASSUMPTION for the overlap rule.
+fn obj_line_pixels(
+    oam: &[u8],
+    vram: &[u8],
+    obsel: u8,
+    line: usize,
+    listed: &sprites::LineSprites,
+) -> [Option<ObjPixel>; FB_WIDTH] {
+    let mut out = [None; FB_WIDTH];
+    let select = sprites::size_select(obsel);
+    for &entry in &listed.indices[..listed.count] {
+        let sprite = sprites::decode(oam, usize::from(entry));
+        let (width, height) = sprites::size_of(select, sprite.large);
+        // The line limit kept this sprite, so the row is inside its height.
+        let row = (line + 256 - usize::from(sprite.y)) % 256;
+        for col in 0..width {
+            let Ok(x) = usize::try_from(i32::from(sprite.x) + col as i32) else {
+                continue;
+            };
+            if x >= FB_WIDTH || out[x].is_some() {
+                continue;
+            }
+            let (part_x, part_y, fx, fy) =
+                sprites::part_position(sprite.hflip, sprite.vflip, width, height, col, row);
+            let tile = sprites::part_tile(sprite.tile, part_x, part_y);
+            // Each 8x8 part is one 4bpp tile at its own address.
+            let index = sample_4bpp(vram, sprites::tile_address(obsel, tile), 0, fx, fy);
+            if index == 0 {
+                continue;
+            }
+            out[x] = Some(ObjPixel {
+                index: 0x80 | (sprite.palette << 4) | index,
+                priority: sprite.priority,
+                palette: sprite.palette,
+            });
+        }
+    }
+    out
 }
 
 impl Ppu {
@@ -225,6 +326,7 @@ impl Ppu {
         let brightness = inidisp & 0x0F;
         let main_mask = self.reg(MAIN_SCREEN_ENABLE);
         let sub_mask = self.reg(SUB_SCREEN_ENABLE);
+        let obsel = self.reg(OBSEL);
         let cgwsel = self.reg(colour::CGWSEL);
         let cgadsub = self.reg(colour::CGADSUB);
         let window = [
@@ -247,6 +349,7 @@ impl Ppu {
         // All reads of `self` happen above. The fields borrowed below are
         // disjoint, so the compiler lets them coexist.
         let vram = self.vram.as_slice();
+        let oam = self.oam.as_slice();
         let cgram = &self.cgram;
         let row = line * FB_WIDTH * 2;
         let fb = &mut self.fb[row..row + FB_WIDTH * 2];
@@ -260,17 +363,20 @@ impl Ppu {
             return;
         }
 
+        let listed = sprites::sprites_on_line(oam, sprites::size_select(obsel), line);
+        let obj = obj_line_pixels(oam, vram, obsel, line, &listed);
+
         let sub_layers = colour::subscreen_layers_on(cgwsel);
-        for x in 0..FB_WIDTH {
+        for (x, &obj_pixel) in obj.iter().enumerate() {
             let raw = [
                 layers[0].sample(vram, x, line),
                 layers[1].sample(vram, x, line),
                 layers[2].sample(vram, x, line),
             ];
             let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
-            let main = front_pixel(&raw, order, main_mask);
+            let main = front_pixel(&raw, obj_pixel, order, main_mask);
             let sub = if sub_layers {
-                front_pixel(&raw, order, sub_mask)
+                front_pixel(&raw, obj_pixel, order, sub_mask)
             } else {
                 None
             };
@@ -278,8 +384,8 @@ impl Ppu {
             // Main pixel: the layer's colour, or the backdrop when nothing is
             // opaque. Force-black zeroes it before math.
             let (source, main_word) = match main {
-                Some((layer, index)) => (Some(layer), cgram_word(cgram, index)),
-                None => (None, backdrop),
+                Some((source, index)) => (source, cgram_word(cgram, index)),
+                None => (Source::Backdrop, backdrop),
             };
             let forced_black = colour::force_black(cgwsel, in_window);
             let main_word = if forced_black { 0 } else { main_word };
@@ -290,8 +396,8 @@ impl Ppu {
                 None => fixed,
             };
 
-            let math = colour::math_allowed(cgwsel, in_window)
-                && colour::math_enabled_for(cgadsub, source);
+            let math =
+                colour::math_allowed(cgwsel, in_window) && math_enabled_for_source(cgadsub, source);
             let word = if math {
                 colour::combine(
                     main_word,
@@ -359,6 +465,22 @@ mod tests {
         words
     }
 
+    /// Only pixel column 0 is opaque (colour 1), in every row.
+    fn left_column_tile() -> [u16; 16] {
+        let mut words = [0u16; 16];
+        for word in &mut words[..8] {
+            *word = 0x0080;
+        }
+        words
+    }
+
+    /// Only row 0 is opaque (colour 1), in all eight columns.
+    fn top_row_tile() -> [u16; 16] {
+        let mut words = [0u16; 16];
+        words[0] = 0x00FF;
+        words
+    }
+
     fn poke_words(p: &mut Ppu, byte_addr: usize, words: &[u16]) {
         for (i, word) in words.iter().enumerate() {
             let at = byte_addr + i * 2;
@@ -370,6 +492,17 @@ mod tests {
         p.write(CGADD, index);
         p.write(CGDATA, colour as u8);
         p.write(CGDATA, (colour >> 8) as u8);
+    }
+
+    /// Writes one OAM entry through the ports. Indices below 64 keep the byte
+    /// address in the low byte, which is all these tests need. Call while the
+    /// screen is forced blank, because OAM writes are blocked otherwise.
+    fn put_sprite(p: &mut Ppu, index: usize, x: u8, y: u8, tile: u8, attr: u8) {
+        p.write(OAMADDH, 0);
+        p.write(OAMADDL, (index * 4) as u8);
+        for byte in [x, y, tile, attr] {
+            p.write(OAMDATA, byte);
+        }
     }
 
     fn mode1(p: &mut Ppu) {
@@ -734,5 +867,177 @@ mod tests {
         p.write(colour::CGWSEL, 0x02);
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 19);
+    }
+
+    #[test]
+    fn sprite_pixel_shows_over_backdrop_only_when_tm_bit_4_is_set() {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 129, 0x001F);
+        poke_words(&mut p, 0x0020, &solid_4bpp(1));
+        put_sprite(&mut p, 0, 10, 0, 1, 0x00);
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 0x001F);
+        assert_eq!(pixel(&p, 9, 0), 0x7C00);
+        assert_eq!(pixel(&p, 18, 0), 0x7C00);
+        // Sprite 1 is tile 0 (empty) at the origin: transparent.
+        assert_eq!(pixel(&p, 0, 0), 0x7C00);
+        p.write(MAIN_SCREEN_ENABLE, 0x00);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 0x7C00);
+    }
+
+    #[test]
+    fn sprite_tile_flips_mirror_the_tile() {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 129, 0x001F);
+        poke_words(&mut p, 0x0020, &left_column_tile());
+        poke_words(&mut p, 0x0040, &top_row_tile());
+        put_sprite(&mut p, 0, 10, 0, 1, 0x00);
+        put_sprite(&mut p, 1, 40, 0, 1, 0x40); // horizontal flip
+        put_sprite(&mut p, 2, 70, 0, 2, 0x80); // vertical flip
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 0x001F);
+        assert_eq!(pixel(&p, 17, 0), 0x7C00);
+        assert_eq!(pixel(&p, 40, 0), 0x7C00);
+        assert_eq!(pixel(&p, 47, 0), 0x001F);
+        // Vertical flip: the opaque top row of tile 2 appears at the bottom.
+        assert_eq!(pixel(&p, 70, 0), 0x7C00);
+        p.render_line(7);
+        assert_eq!(pixel(&p, 70, 7), 0x001F);
+        assert_eq!(pixel(&p, 77, 7), 0x001F);
+    }
+
+    /// Mode 1 scene with one BG1 pixel at (0, 0) and one sprite pixel at the
+    /// same spot, both colour index 1. Returns the pixel at (0, 0).
+    fn priority_pixel(bg_entry: u16, attr: u8) -> u16 {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        set_colour(&mut p, 129, 0x03E0);
+        poke_words(&mut p, 0x2020, &solid_4bpp(1)); // BG1 tile 1
+        poke_words(&mut p, 0x4020, &solid_4bpp(1)); // sprite tile 1 with OBSEL 1
+        p.write(BG12NBA, 0x01);
+        poke_words(&mut p, 0x0000, &[bg_entry]);
+        p.write(OBSEL, 0x01);
+        put_sprite(&mut p, 0, 0, 0, 1, attr);
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x11);
+        p.render_line(0);
+        pixel(&p, 0, 0)
+    }
+
+    #[test]
+    fn sprite_priority_sits_between_bg1_priority_levels() {
+        // Low-priority BG1: sprites at priority 2 and 3 are in front.
+        assert_eq!(priority_pixel(0x0001, 0x30), 0x03E0);
+        assert_eq!(priority_pixel(0x0001, 0x20), 0x03E0);
+        // Sprite at priority 0 is behind BG1's low-priority pixel.
+        assert_eq!(priority_pixel(0x0001, 0x00), 0x001F);
+        // High-priority BG1: sprite at priority 2 is behind it.
+        assert_eq!(priority_pixel(0x2001, 0x20), 0x001F);
+        // Sprite at priority 3 is in front of it.
+        assert_eq!(priority_pixel(0x2001, 0x30), 0x03E0);
+    }
+
+    /// Two sprites at x = 10: the first at OAM index 0 uses `first_tile`, the
+    /// second uses tile 2. Returns the pixel at (10, 0).
+    fn overlap_pixel(first_tile: u8) -> u16 {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 129, 0x001F);
+        set_colour(&mut p, 130, 0x03E0);
+        poke_words(&mut p, 0x0020, &solid_4bpp(1));
+        poke_words(&mut p, 0x0040, &solid_4bpp(2));
+        put_sprite(&mut p, 0, 10, 0, first_tile, 0x00);
+        put_sprite(&mut p, 1, 10, 0, 2, 0x00);
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.render_line(0);
+        pixel(&p, 10, 0)
+    }
+
+    #[test]
+    fn lowest_oam_index_with_an_opaque_pixel_wins() {
+        // Tile 0 is empty, so sprite 1 shows through sprite 0.
+        assert_eq!(overlap_pixel(0), 0x03E0);
+        // Sprite 0 is opaque and in front.
+        assert_eq!(overlap_pixel(1), 0x001F);
+    }
+
+    #[test]
+    fn sixteen_by_sixteen_sprite_reads_four_parts_in_order() {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 129, 0x001F);
+        set_colour(&mut p, 130, 0x03E0);
+        poke_words(&mut p, 0x0020, &solid_4bpp(1)); // part (0, 0): tile 1
+        poke_words(&mut p, 0x0040, &solid_4bpp(2)); // part (1, 0): tile 2
+        put_sprite(&mut p, 0, 10, 0, 1, 0x00);
+        // Sprite 0 is large: bit 1 of the first high-table byte (OBJ0 size).
+        p.oam.bytes_mut()[0x200] = 0x02;
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 0x001F);
+        assert_eq!(pixel(&p, 17, 0), 0x001F);
+        assert_eq!(pixel(&p, 18, 0), 0x03E0);
+        // Line 8 is the second part row: tile 17 is empty.
+        p.render_line(8);
+        assert_eq!(pixel(&p, 10, 8), 0x7C00);
+        assert_eq!(pixel(&p, 18, 8), 0x7C00);
+    }
+
+    #[test]
+    fn sprite_names_use_obsel_base_and_tile_bit_8() {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 129, 0x001F);
+        // OBSEL bits 2-0 = 1: name base $4000. Tile 100h starts at base + $2000.
+        poke_words(&mut p, 0x6000, &solid_4bpp(1));
+        p.write(OBSEL, 0x01);
+        put_sprite(&mut p, 0, 10, 0, 0x00, 0x01); // attr bit 0 = tile bit 8
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 0x001F);
+    }
+
+    #[test]
+    fn sprite_colour_math_applies_only_to_palettes_4_to_7() {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 129, 0x0000); // palette 0, index 1
+        set_colour(&mut p, 193, 0x0000); // palette 4, index 1 (0x80 | 4 << 4 | 1)
+        poke_words(&mut p, 0x0020, &solid_4bpp(1));
+        put_sprite(&mut p, 0, 10, 0, 1, 0x00); // palette 0
+        put_sprite(&mut p, 1, 40, 0, 1, 0x08); // palette 4 (attr bits 3-1)
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.write(COLDATA, 0x28); // fixed colour: red 8
+        p.write(colour::CGADSUB, 0x10); // sprite math
+        p.write(colour::CGWSEL, 0x00); // math always, subscreen layers off
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 0);
+        assert_eq!(pixel(&p, 40, 0), 8);
+    }
+
+    #[test]
+    fn forced_blank_hides_sprites() {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 129, 0x001F);
+        poke_words(&mut p, 0x0020, &solid_4bpp(1));
+        put_sprite(&mut p, 0, 10, 0, 1, 0x00);
+        mode1(&mut p);
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.write(INIDISP, 0x8F);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 10, 0), 0);
     }
 }

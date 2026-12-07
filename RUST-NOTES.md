@@ -1024,3 +1024,12 @@ Tests: nine in `core/src/ppu/sprites.rs`, all ROM-free.
 - Correction: STAT77 bits 6 and 7 are not per line. They are set during the frame and stay set until the end of V-blank (regs.txt wording, from the excerpt). The earlier plan to reset them at line 0 is replaced: part 2b keeps them as frame state and clears them when V-blank ends.
 - ASSUMPTION: the flags are set whether or not OBJs are enabled and whether or not the screen is forced blank, as the excerpt says.
 - Open: wiring $213E reads. The existing test expects $213E to read as open bus. Changing that test needs a spec-backed reason, and bits 5-0 (open bus and version) must be settled first. Not in part 2b.
+## Milestone 7e part 2b: sprite drawing in mode 1
+- Scope: sprites are drawn in BG mode 1 only. Other modes still fill the backdrop. The overflow flags are not wired in this step (see 2b-ii).
+- ASSUMPTION: sprite CGRAM index = 128 + palette * 16 + colour index.
+- ASSUMPTION: mode 1 sprite priority order is the regs.txt chart, decoded. Normal: OBJ3, BG1 hi, BG2 hi, OBJ2, BG1 lo, BG2 lo, OBJ1, BG3 hi, OBJ0, BG3 lo. With BGMODE bit 3: BG3 hi, OBJ3, BG1 hi, BG2 hi, OBJ2, BG1 lo, BG2 lo, OBJ1, OBJ0, BG3 lo. One source.
+- ASSUMPTION: the lowest OAM index with an opaque pixel in a column wins that column.
+- ASSUMPTION: sprite colour math applies only to palettes 4-7, with CGADSUB bit 4. Single source (the regs.txt note).
+- ASSUMPTION: sprite row = (line - Y) mod 256. The line limit keeps only sprites whose row is inside their height.
+- Palette index 0 is transparent for sprites.
+- Tests added: 8 (the sprite tests in render.rs).
