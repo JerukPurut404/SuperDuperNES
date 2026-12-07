@@ -979,3 +979,34 @@ ASSUMPTION: these are behaviour observations from one emulator's source. Timing 
 - Test errors found while fixing (both in the test, not the emulator): (1) the first versions timed from the moment `start_video` was called, so every check ran before line 0. A probe showed `hdma_running` at 0 on every line, with `table_addr` at 0. (2) The first draft used repeat entries (`$F0`). A repeat entry reads a data byte per line, so a 112-line block needs 112 bytes. The test now uses hold entries (`$70`, bit 7 clear).
 - ASSUMPTION: if a table held data for line 224, that transfer would run in V-blank. Not tested.
 - Tool note: `window_code.py` prints master clocks within the line (0 to 1363), not dots. Divide by 4 for dots. Calls to the window routine are about 1,790 master clocks apart.
+
+## Milestone 7e part 1: OAM decoding and sprite line coverage
+
+What this step does: decodes the 128 OAM entries (low table, 4 bytes each; high table, 2 bits each) and works out which screen lines each sprite covers. It draws nothing yet, so the framebuffer does not change.
+
+Facts used, with their status:
+- ASSUMPTION: OBSEL size table (bits 7-5), from memory. Pairs are in `sprites.rs`.
+- ASSUMPTION: the sprite top line is Y, with no offset, and Y wraps at 256. This replaces the Y + 1 written earlier in this step. That offset came from NES habit, not from a source. Evidence: a 32-line sprite at Y 224 is fully hidden only with no offset (indirect, from a SNESdev wiki excerpt). Verify in a play-test against a sprite of known position.
+- ASSUMPTION: X is a 9-bit signed value (-256 to 255), from the low byte plus bit 8 in the high table.
+- ASSUMPTION: low-table attributes: bit 7 V-flip, bit 6 H-flip, bits 5-4 priority, bits 3-1 palette, bit 0 tile bit 8.
+- ASSUMPTION: high table at $200 + index / 4, shift (index % 4) * 2; bit 0 of the pair is X bit 8, bit 1 is the size flag.
+
+Not decided yet (part 2):
+- Resolved (ASSUMPTION, two references agree): name base is bits 2-0 times 16 KB. Bit 2 adds 64 KB, which wraps in 64 KB VRAM, so the snes9x checklist's (bits 1-0) << 14 gives the same address. Tiles 000h-0FFh are at base + tile * 32. Tiles 100h-1FFh are at base + 0x2000 + (nn << 13) + (tile - 0x100) * 32, where nn is bits 4-3 and 0 means no gap. The snes9x 'N << 13' and the memory '(N + 1) << 13' describe the same address once the first 8 KB page is counted. Coded in part 2.
+- Per-line limits (32 sprites, 34 8x8 tiles) and OAM priority rotation ($2103 bit 7).
+- Sprite priority against the BG layers (the mode 1 order in `render.rs` has no OBJ entries yet).
+
+Tests: nine in `core/src/ppu/sprites.rs`, all ROM-free.
+
+## Milestone 7e part 1: corrections from the spec excerpts
+
+- Y offset: corrected to no offset (see the top-line entry above). The Y + 1 was my error.
+- Per-line overflow flags: the excerpt cites $4215. The flags are STAT77 at $213E: bit 7 is time over (more than 34 eight-pixel slices on a line), bit 6 is range over (more than 32 sprites on a line). $4215 is the divider's quotient high byte in the register sheet.
+- OBSEL size table: matches Anomie's regs.txt and FullSNES. Both are quoted excerpts, not the datasheet.
+- OAM attributes and the high table: match the FullSNES excerpt. Single source.
+- Mode 1 BG order in `render.rs` (ORDER_NORMAL and ORDER_BG3_TOP) matches the regs.txt chart. Sprite entries are added in part 2.
+- OAM priority rotation ($2103 bit 7) is not implemented. The current code reads only bit 0 of $2103.
+- Overlap rule (ASSUMPTION, from the excerpt): the lowest-index opaque sprite pixel is the OBJ pixel, and its priority attribute is the one compared with the BG layers.
+- OBJ palettes 4-7 may take colour math (from the FullSNES excerpt). Part 2 needs a source ID for these pixels.
+- OBJ palette base in CGRAM (128 + palette * 16) is ASSUMPTION; the excerpts do not state it.
+- Name base and gap formulas: see the resolved entry above.

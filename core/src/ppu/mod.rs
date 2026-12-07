@@ -10,6 +10,7 @@
 pub mod colour;
 pub mod memory;
 pub mod render;
+pub mod sprites;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use memory::{Cgram, Oam, Vram, OAM_BYTES, VRAM_WORD_MASK};
