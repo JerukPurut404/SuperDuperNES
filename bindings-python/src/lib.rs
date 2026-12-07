@@ -116,6 +116,14 @@ impl PyMachine {
         self.inner.bus.peek(addr)
     }
 
+    /// $420C as last written: the HDMA enable mask. Read-only.
+    fn hdma_enable(&self) -> u8 {
+        self.inner.bus.dma.hdmaen
+    }
+    /// Channels whose HDMA table is still running this frame. Read-only.
+    fn hdma_running(&self) -> u8 {
+        self.inner.bus.dma.hdma_running
+    }
     fn write(&mut self, addr: u32, value: u8) {
         self.inner.write(addr, value);
     }

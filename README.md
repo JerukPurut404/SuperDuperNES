@@ -99,9 +99,9 @@ Current snapshot, as of the 7f follow-up commit:
 
 - [ ] Sprites (OBJ) and OAM drawing. Needed for Mario, enemies and the logo.
 - [ ] Nintendo logo screen and circle transition missing from Super Mario World. Cause not confirmed.
-- [ ] Per-line window writes on the title screen (stripes). Source not confirmed.
-- [ ] CGWSEL colour-math region bits (4-5): two readings disagree, needs a second source.
-- [ ] Window selector bit layout: from the supplied reference, needs a second source.
+- [ ] Per-line window writes on the title screen: channel 7 HDMA (table $00927C, dest $2126/$2127) confirmed; the game code that fills the table is not identified.
+- [ ] CGWSEL colour-math regions (bits 5-4 prevent, 7-6 clip): regions confirmed by a second source; numeric encodings still ASSUMPTION.
+- [ ] Window selector bits (enable bit 1, invert bit 0): from the supplied reference and covered by tests; no second source for the numeric encodings.
 - [ ] BG/OBJ window masks, TMW and TSW
 - [ ] PPU modes 0 and 2–7, mosaic and offset-per-tile
 - [ ] MVN/MVP operand order and cycle counts unverified against the W65C816S table

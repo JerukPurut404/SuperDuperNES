@@ -937,3 +937,15 @@ ASSUMPTION:
 ASSUMPTION:
 - Numeric encodings of CGWSEL bits 5-4 and 7-6 (0 never, 1 outside, 2 inside, 3 always for clipping; the same for prevention, as the earlier reference gave for math). The second source gives regions only.
 - Window logic and screen order: as in the earlier 7f and follow-up notes.
+
+## 7f follow-up 2: HDMA accessors and channel 7 trace
+- Added read-only `hdma_enable()` and `hdma_running()` on `Machine` (bindings-python/src/lib.rs). They change no state, so STATE_VERSION stays 18. Test: tests/test_hdma_accessors.py.
+- The earlier trace used peek() on $420B and $420C. Those registers are write-only, so the reads were invalid. This trace uses the accessors and replaces the earlier enable data.
+- Frame 400: ch7 enabled from line 0 (ctl $41, indirect, mode 1, dest $2126/$2127). Table at $00927C, indirect bank $00. Table bytes F0 A0 04 F0 80 05: two repeat entries of 112 lines, data at $00:04A0 and $00:0580. Together they cover lines 0-223.
+- $420C mask: $80 at line 0, $00 at line 226, $80 at line 242. Samples are mid-line, in V-blank.
+- Confirmed: ch7 is the source of the per-line WH0/WH1 writes. The data is in WRAM $0004A0-$0006 5F, written by game code that is not yet identified.
+- OPEN: hdma_running stays $80 through line 261, though the visible entries end at line 223. Either the table continues past line 223 or the running bit is not cleared at the end of the table. The table walk will settle this.
+- OPEN: why most lines show WH0=$3E/WH1=$C2 and a few lines show $00/$FF.
+ASSUMPTION:
+- The table walk reads the channel registers as they stand at line 0 mid-line. If the core advances the table pointer during transfers, the decode will not match the core's values.
+- Indirect data addresses wrap at 16 bits within the bank. Not tested.
