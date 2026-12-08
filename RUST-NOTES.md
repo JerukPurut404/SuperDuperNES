@@ -1310,3 +1310,15 @@ Test changes (stated):
   The off-screen test first set only 40 sprites. Sprites 40-127 were zeroed (X 0, Y 0), so they were on screen and listed. The 32-and-range-flag result was correct for that OAM. The setup now places all 128 sprites off screen.
 
 Counts at this commit: 543 Rust, 125 pytest.
+
+## Manual joypad serial port ($4016/$4017)
+Source: snes9x `S9xSetCPU` (`ppu.cpp` L1245-1250: `$4016` strobe, `$4017` writes ignored), `S9xGetCPU` (`ppu.cpp` L1603-1605), and `S9xSetJoypadLatch` / `S9xReadJOYSERn` (`controls.cpp` L2814-3000), as relayed. Not copied.
+- Strobe bit 0 of `$4016` set latches the live pad words (bits 15-4). While the strobe is high, reads return bit 15 without advancing.
+- Strobe clear: each read returns the next bit, B first. After 16 reads the line returns 1.
+- `$4016` reads keep open bus in bits 7-2 and clear bit 1. `$4017` also sets bits 4-2 (`0x1C`).
+- Bits 3-0 of the pad word read as 0 (standard pad).
+- Serial reads and auto-joypad read the same live words and keep separate state.
+- Multitap pads 3 and 4 are not modelled.
+- ASSUMPTION: the relayed behaviour matches hardware for standard pads. Not checked on a test ROM.
+- State: `SerialPads` is saved inside the `SREG` chunk. `STATE_VERSION` 22 -> 23.
+Counts at this commit: 556 Rust, 125 pytest.

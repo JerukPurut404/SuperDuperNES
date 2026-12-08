@@ -9,6 +9,7 @@
 //! Everything marked ASSUMPTION comes from memory and is not yet checked
 //! against a datasheet.
 
+use crate::joypad::SerialPads;
 use crate::state::{StateError, StateReader, StateWriter};
 
 pub const NMITIMEN: u16 = 0x4200;
@@ -89,6 +90,8 @@ pub struct SysRegs {
     /// RDMPYL/RDMPYH ($4216/$4217): product of the last multiply, or the
     /// remainder of the last divide.
     product_or_remainder: u16,
+    /// Manual serial port at $4016/$4017. Its button reads use the live pad words.
+    serial: SerialPads,
 }
 
 impl SysRegs {
@@ -281,6 +284,21 @@ impl SysRegs {
         }
     }
 
+    /// $4016 write: bit 0 is the strobe. The live pad state is latched here.
+    pub fn serial_strobe(&mut self, value: u8) {
+        self.serial.write_strobe(value, self.buttons);
+    }
+
+    /// Reads $4016 or $4017 and advances that pad's count.
+    pub fn serial_read(&mut self, port: u16, open_bus: u8) -> u8 {
+        self.serial.read(port, open_bus, self.buttons)
+    }
+
+    /// The serial port value without side effects.
+    pub fn serial_peek(&self, port: u16, open_bus: u8) -> u8 {
+        self.serial.peek(port, open_bus, self.buttons)
+    }
+
     pub fn save(&self, w: &mut StateWriter) {
         w.put_u8(self.nmitimen);
         w.put_u16(self.htime);
@@ -297,6 +315,7 @@ impl SysRegs {
         w.put_u16(self.dividend);
         w.put_u16(self.quotient);
         w.put_u16(self.product_or_remainder);
+        self.serial.save(w);
     }
 
     /// Reads a saved block into a new value. The caller swaps it in only after
@@ -316,6 +335,7 @@ impl SysRegs {
         let dividend = r.get_u16()?;
         let quotient = r.get_u16()?;
         let product_or_remainder = r.get_u16()?;
+        let serial = SerialPads::parse(r)?;
         if htime > TIMER_MASK || vtime > TIMER_MASK {
             return Err(StateError::BadValue);
         }
@@ -334,6 +354,7 @@ impl SysRegs {
             dividend,
             quotient,
             product_or_remainder,
+            serial,
         })
     }
 }
@@ -665,5 +686,30 @@ mod tests {
         regs.save(&mut w);
         let mut r = StateReader::new(w.into_bytes());
         assert_eq!(SysRegs::parse(&mut r), Ok(regs));
+    }
+}
+
+#[cfg(test)]
+mod serial_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn strobe_and_reads_use_the_live_pad_state() {
+        let mut regs = SysRegs::default();
+        regs.set_buttons(0, 0x8000);
+        regs.serial_strobe(1);
+        regs.serial_strobe(0);
+        assert_eq!(regs.serial_read(0x4016, 0) & 1, 1);
+        assert_eq!(regs.serial_read(0x4016, 0) & 1, 0);
+    }
+
+    #[test]
+    fn port_4017_reads_pad_two() {
+        let mut regs = SysRegs::default();
+        regs.set_buttons(1, 0x4000);
+        regs.serial_strobe(1);
+        regs.serial_strobe(0);
+        assert_eq!(regs.serial_read(0x4017, 0) & 1, 0);
+        assert_eq!(regs.serial_read(0x4017, 0) & 1, 1);
     }
 }

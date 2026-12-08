@@ -17,6 +17,7 @@ pub mod sram;
 
 use crate::apu::{Apu, APU_FIRST, APU_LAST};
 use crate::dma::{Dma, DMA_FIRST, DMA_LAST, HDMAEN, MDMAEN};
+use crate::joypad::{JOYSER0, JOYSER1};
 use crate::ppu::Ppu;
 use crate::state::{StateError, StateReader, StateWriter};
 use crate::sysregs::{Requests, SysRegs};
@@ -309,6 +310,7 @@ impl Bus {
                     .cpu_read(usize::from(offset - APU_FIRST), self.clock),
             ),
             _ if Ppu::owns(offset) => self.ppu.read(offset),
+            JOYSER0 | JOYSER1 => Some(self.sysregs.serial_read(offset, self.open_bus)),
             _ => self.sysregs.read(offset),
         }
     }
@@ -328,6 +330,8 @@ impl Bus {
                     .cpu_write(usize::from(offset - APU_FIRST), value, self.clock);
             }
             _ if Ppu::owns(offset) => self.ppu.write(offset, value),
+            JOYSER0 => self.sysregs.serial_strobe(value),
+            JOYSER1 => {}
             _ => {
                 let requests = self.sysregs.write(offset, value);
                 self.pending = self.pending.merge(requests);
@@ -342,6 +346,7 @@ impl Bus {
             DMA_FIRST..=DMA_LAST => self.dma.read(offset),
             APU_FIRST..=APU_LAST => Some(self.apu.peek_cpu(usize::from(offset - APU_FIRST))),
             _ if Ppu::owns(offset) => self.ppu.peek(offset),
+            JOYSER0 | JOYSER1 => Some(self.sysregs.serial_peek(offset, self.open_bus)),
             _ => self.sysregs.peek(offset),
         }
     }

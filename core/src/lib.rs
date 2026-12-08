@@ -11,6 +11,7 @@ pub mod cpu;
 pub mod dma;
 pub mod frame;
 pub mod hdma;
+pub mod joypad;
 pub mod machine;
 pub mod ppu;
 pub mod scheduler;
