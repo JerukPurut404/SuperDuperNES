@@ -54,6 +54,9 @@ pub const BG1VOFS: u16 = 0x210E;
 pub const BG4VOFS: u16 = 0x2114;
 /// BG1HOFS through BG4VOFS: eight write-twice scroll registers.
 const SCROLL_REGS: usize = 8;
+/// Scroll offsets are 10 bits. Storage keeps bits 8-10 as well, because the
+/// next horizontal write reads them.
+const SCROLL_MASK: u16 = 0x03FF;
 
 fn reg_index(addr: u16) -> usize {
     usize::from(addr - REG_FIRST)
@@ -86,10 +89,11 @@ pub struct Ppu {
     range_over: bool,
     /// STAT77 bit 7: more than 34 eight-pixel slices on a line. Frame state.
     time_over: bool,
-    /// BG1HOFS..BG4VOFS, each combined from two writes into 10 bits.
+    /// BG1HOFS..BG4VOFS as snes9x stores them: the full 16-bit value.
     scroll: [u16; SCROLL_REGS],
-    /// Low byte waiting for its high byte, one slot per scroll register.
-    scroll_low: [Option<u8>; SCROLL_REGS],
+    /// Shared scroll latch (snes9x BGnxOFSbyte): the last byte written to
+    /// any of $210D-$2114.
+    scroll_latch: u8,
     /// Sub-screen backdrop colour from COLDATA, BGR555. Each write changes only
     /// the channels it selects, so this is state, not the last value written.
     fixed_colour: u16,
@@ -119,7 +123,7 @@ impl Default for Ppu {
             range_over: false,
             time_over: false,
             scroll: [0; SCROLL_REGS],
-            scroll_low: [None; SCROLL_REGS],
+            scroll_latch: 0,
             fb: vec![0; render::FB_BYTES],
             fixed_colour: 0,
         }
@@ -212,7 +216,7 @@ impl Ppu {
 
     /// The eight scroll values, BG1HOFS to BG4VOFS, in register order.
     pub fn scroll_values(&self) -> [u16; SCROLL_REGS] {
-        self.scroll
+        self.scroll.map(|value| value & SCROLL_MASK)
     }
 
     pub fn vram_address(&self) -> u16 {
@@ -228,16 +232,20 @@ impl Ppu {
         self.in_vblank || (self.reg(INIDISP) & 0x80) != 0
     }
 
-    /// Scroll registers take a low byte, then a high byte; only bits 1-0 of
-    /// the high byte count. ASSUMPTION: each register has its own flip-flop.
-    /// Relay conflict noted in RUST-NOTES.md (shared BGnxOFSbyte in snes9x).
+    /// Scroll registers share one latch: the last byte written to any of
+    /// $210D-$2114 (snes9x BGnxOFSbyte, ppu.cpp L462-504).
+    /// Horizontal ($210D, $210F, $2111, $2113): bits 3-7 from the latch and
+    /// bits 8-10 of the register's old value in bits 0-2.
+    /// Vertical ($210E, $2110, $2112, $2114): the latch is the low byte.
     fn write_scroll(&mut self, addr: u16, value: u8) {
         let slot = usize::from(addr - BG1HOFS);
-        if let Some(low) = self.scroll_low[slot].take() {
-            self.scroll[slot] = u16::from(low) | (u16::from(value & 0x03) << 8);
+        let high = u16::from(value) << 8;
+        self.scroll[slot] = if slot.is_multiple_of(2) {
+            high | u16::from(self.scroll_latch & !0x07) | ((self.scroll[slot] >> 8) & 0x07)
         } else {
-            self.scroll_low[slot] = Some(value);
-        }
+            high | u16::from(self.scroll_latch)
+        };
+        self.scroll_latch = value;
     }
 
     fn reg(&self, addr: u16) -> u8 {
@@ -355,10 +363,10 @@ impl Ppu {
         w.put_bool(self.in_vblank);
         w.put_bool(self.range_over);
         w.put_bool(self.time_over);
-        for (value, low) in self.scroll.iter().zip(self.scroll_low.iter()) {
+        for value in &self.scroll {
             w.put_u16(*value);
-            put_opt(w, *low);
         }
+        w.put_u8(self.scroll_latch);
         w.put_u16(self.fixed_colour);
     }
 
@@ -384,10 +392,10 @@ impl Ppu {
         ppu.in_vblank = r.get_bool()?;
         ppu.range_over = r.get_bool()?;
         ppu.time_over = r.get_bool()?;
-        for (value, low) in ppu.scroll.iter_mut().zip(ppu.scroll_low.iter_mut()) {
+        for value in &mut ppu.scroll {
             *value = r.get_u16()?;
-            *low = get_opt(r)?;
         }
+        ppu.scroll_latch = r.get_u8()?;
         ppu.fixed_colour = r.get_u16()?;
         if (ppu.fixed_colour & 0x8000) != 0 {
             return Err(StateError::BadValue);
@@ -639,5 +647,39 @@ mod register_view_tests {
         p.write(BG1HOFS, 0x34);
         p.write(BG1HOFS, 0x01);
         assert_eq!(p.scroll_values()[0], 0x134);
+    }
+}
+
+#[cfg(test)]
+mod scroll_latch_tests {
+    use super::*;
+
+    #[test]
+    fn scroll_writes_share_one_latch_across_all_registers() {
+        let mut p = Ppu::default();
+        p.write(BG1HOFS, 0x34); // horizontal: 0x3400, latch $34
+        p.write(BG1VOFS, 0x01); // vertical: 0x0100 | $34 = 0x0134, latch $01
+        p.write(0x210F, 0x02); // horizontal: 0x0200, latch $01 has no bits 3-7
+        assert_eq!(p.scroll[0], 0x3400);
+        assert_eq!(p.scroll[1], 0x0134);
+        assert_eq!(p.scroll[2], 0x0200);
+        assert_eq!(p.scroll_latch, 0x02);
+    }
+
+    #[test]
+    fn horizontal_write_takes_low_bits_from_old_bits_8_to_10() {
+        let mut p = Ppu::default();
+        p.write(BG1HOFS, 0x05); // 0x0500, latch $05
+        p.write(BG1HOFS, 0x00); // low three bits come from old bits 8-10 (5)
+        assert_eq!(p.scroll_values()[0], 0x0005);
+    }
+
+    #[test]
+    fn scroll_values_report_only_the_ten_offset_bits() {
+        let mut p = Ppu::default();
+        p.write(BG1HOFS, 0xFF); // 0xFF00
+        p.write(BG1HOFS, 0xFF); // 0xFF00 | 0xF8 | 7 = 0xFFFF stored
+        assert_eq!(p.scroll[0], 0xFFFF);
+        assert_eq!(p.scroll_values()[0], 0x03FF);
     }
 }

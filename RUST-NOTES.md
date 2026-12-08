@@ -1250,3 +1250,28 @@ ASSUMPTIONs:
 
 Open: DrawOBJS sets GFX.Z1 = 2. The sprite pixel writer's depth compare is not
 yet relayed. The ordering uses only Z2.
+
+## Scroll latch: one shared BGnxOFS latch
+
+snes9x (`ppu.cpp` L462–504, relayed): all eight BG scroll registers, `$210D`–`$2114`, share one latch (`BGnxOFSbyte`).
+
+- Horizontal (`$210D`, `$210F`, `$2111`, `$2113`): offset = (new byte << 8) | (latch & ~7) | ((old offset >> 8) & 7).
+- Vertical (`$210E`, `$2110`, `$2112`, `$2114`): offset = (new byte << 8) | latch.
+- Then latch = new byte.
+
+`$210D` and `$210E` also set the mode 7 offsets from the separate mode 7 latch (`M7byte`). That latch is unchanged.
+
+Our code: `write_scroll` in `core/src/ppu/mod.rs` implements the rules above. Storage keeps the full 16-bit value, because the next horizontal write reads bits 8–10. `scroll_values()` masks to 10 bits (`SCROLL_MASK = 0x03FF`) for the renderer and the Python `scroll` key.
+
+ASSUMPTION: the renderer uses only the low 10 bits. `Layer::sample` moduli are at most 1024 (1 or 2 maps × 32 tiles × 8 or 16 pixels), so bits 10 and above cannot change a sampled position.
+
+ASSUMPTION: mode 7 per-line values are read at draw time, not captured per line as snes9x does (`gfx.cpp` L271–296). They differ only if a mode 7 register changes between the line event and the draw.
+
+Save format: eight `u16` offsets, then one `u8` latch, replacing eight optional low bytes. `STATE_VERSION` 21 → 22.
+
+Test changes (stated):
+- `render_state_round_trips` (`render.rs`): comment changed; `scroll_low[0] == Some(0x34)` replaced by `scroll_latch == 0x03`, the last byte written.
+- New module `scroll_latch_tests` in `mod.rs` (3 tests): shared latch across registers; horizontal write keeps old bits 8–10 in its low three bits; `scroll_values()` reports only ten bits.
+- Unchanged and passing: `scroll_view_reports_combined_values`, `scroll_registers_combine_low_then_high_bytes`, `wide_map_puts_the_second_column_at_0x800`, `tall_map_puts_the_second_row_at_0x800`, `tile_flips_mirror_horizontal_and_vertical`.
+
+Counts at this commit: 540 Rust, 125 pytest.

@@ -472,24 +472,24 @@ impl Ppu {
                 screen: self.reg(BG1SC),
                 char_base: nibble_base(nba12 & 0x0F),
                 big_tiles: (bgmode & BGMODE_BG1_BIG) != 0,
-                hscroll: self.scroll[0],
-                vscroll: self.scroll[1],
+                hscroll: self.scroll_values()[0],
+                vscroll: self.scroll_values()[1],
             },
             Layer {
                 bpp: 4,
                 screen: self.reg(BG2SC),
                 char_base: nibble_base(nba12 >> 4),
                 big_tiles: (bgmode & BGMODE_BG2_BIG) != 0,
-                hscroll: self.scroll[2],
-                vscroll: self.scroll[3],
+                hscroll: self.scroll_values()[2],
+                vscroll: self.scroll_values()[3],
             },
             Layer {
                 bpp: 2,
                 screen: self.reg(BG3SC),
                 char_base: nibble_base(nba34 & 0x0F),
                 big_tiles: (bgmode & BGMODE_BG3_BIG) != 0,
-                hscroll: self.scroll[4],
-                vscroll: self.scroll[5],
+                hscroll: self.scroll_values()[4],
+                vscroll: self.scroll_values()[5],
             },
         ]
     }
@@ -854,7 +854,7 @@ mod tests {
     #[test]
     fn render_state_round_trips() {
         let mut p = Ppu::default();
-        p.write(BG1HOFS, 0x34); // leaves a low byte pending
+        p.write(BG1HOFS, 0x34); // sets the shared scroll latch
         p.write(BG3VOFS, 0x12);
         p.write(BG3VOFS, 0x03);
         p.set_in_vblank(true);
@@ -867,7 +867,7 @@ mod tests {
         };
         assert_eq!(loaded, p);
         assert_eq!(loaded.scroll[5], 0x312);
-        assert_eq!(loaded.scroll_low[0], Some(0x34));
+        assert_eq!(loaded.scroll_latch, 0x03);
     }
 
     #[test]
