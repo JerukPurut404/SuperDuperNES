@@ -28,6 +28,7 @@ with warnings.catch_warnings():
     import sdl2
 
 import sdnes
+from desktop_platform.inputs import pad_bits
 from frontend.audio import BYTES_PER_FRAME, SAMPLE_RATE, AudioOut
 from frontend.convert import planar_to_interleaved
 from frontend.display import Display
@@ -39,6 +40,28 @@ MAX_LAG_SECONDS = 0.1  # if this far behind, restart the pacing clock rather tha
 AUDIO_TARGET_MS = 60  # ASSUMPTION: chosen by hand; tune after play tests
 AUDIO_TARGET_BYTES = SAMPLE_RATE * BYTES_PER_FRAME * AUDIO_TARGET_MS // 1000  # 7680 bytes
 AUDIO_WAIT_SECONDS = 0.002  # how long to wait before rechecking a full queue
+
+# SDL key for each pad button. Arrow keys form the d-pad.
+KEY_SCANCODES = {
+    "UP": sdl2.SDL_SCANCODE_UP,
+    "DOWN": sdl2.SDL_SCANCODE_DOWN,
+    "LEFT": sdl2.SDL_SCANCODE_LEFT,
+    "RIGHT": sdl2.SDL_SCANCODE_RIGHT,
+    "B": sdl2.SDL_SCANCODE_Z,
+    "A": sdl2.SDL_SCANCODE_X,
+    "Y": sdl2.SDL_SCANCODE_A,
+    "X": sdl2.SDL_SCANCODE_S,
+    "L": sdl2.SDL_SCANCODE_Q,
+    "R": sdl2.SDL_SCANCODE_W,
+    "START": sdl2.SDL_SCANCODE_RETURN,
+    "SELECT": sdl2.SDL_SCANCODE_RSHIFT,
+}
+
+
+def _keyboard_pad() -> int:
+    """Pad bits for the keys held now. SDL refreshes this state as the event queue is polled."""
+    keys = sdl2.SDL_GetKeyboardState(None)
+    return pad_bits(lambda name: keys[KEY_SCANCODES[name]] != 0)
 
 
 def _quit_requested() -> bool:
@@ -101,6 +124,7 @@ def run_session(
             if audio is not None and audio_is_full(audio.queued_bytes()):
                 time.sleep(AUDIO_WAIT_SECONDS)
                 continue
+            machine.set_buttons(0, _keyboard_pad())
             runner.run_frame()
             display.present(machine.get_framebuffer())
             planar = machine.get_audio()
