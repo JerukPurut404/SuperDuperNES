@@ -1205,3 +1205,48 @@ ASSUMPTION list for this step:
   writes are treated as not touching it, until ppu.cpp $210F-$2114 is relayed.
 - The product uses the high byte of matrix B as a signed multiplier (snes9x
   MatrixB >> 8).
+
+## Milestone 7g-ii and 7g-iii: mode 7 fetch and composition
+Combined in one commit: the fetch has no caller on its own, and the chain runs
+clippy with -D warnings.
+
+Fetch (core/src/ppu/mode7.rs, Mode7::row):
+- Source X and Y per column from A-D, centre and offsets (tileimpl.h L537-603).
+  CLIP_10_BIT_SIGNED is tileimpl.h L509. The 13-bit sign extension of centre
+  and offsets is (v << 19) >> 19 (L563-567).
+- Source row = output row + 1, the BG line offset (tileimpl.h L699-702).
+  With M7SEL bit 1 set, the source row is 255 - (output row + 1).
+- M7SEL (ppu.cpp L561-570): repeat = bits 7-6, with value 1 treated as 0;
+  bit 1 V-flip; bit 0 H-flip.
+- Wrap (repeat 0): positions masked to 10 bits. Repeat 2: outside the map is
+  transparent. Repeat 3: outside the map uses tile 0.
+- Map: the byte at ((Y & ~7) << 5) + ((X >> 2) & ~1) gives the tile.
+  Pixel bytes are at 1 + tile * 128 + ((Y & 7) << 4) + ((X & 7) << 1)
+  (VRAM1 = VRAM + 1, tileimpl.h L541). This closes the layout ASSUMPTION
+  from 7g-i.
+- Index 0 is transparent.
+
+Composition (render.rs):
+- Sprite depth is D + 4 + 4p for OAM priority p (gfx.cpp L785; DrawOBJS(D + 4)
+  at L340). The relay confirms ORDER_NORMAL and ORDER_BG3_TOP against DO_BG
+  (gfx.cpp L346-411).
+- Mode 7 order with D = 32: OBJ 3 (48), OBJ 2 (44), OBJ 1 (40), plane (39),
+  OBJ 0 (36). ORDER_MODE7 uses Step::Bg(0, false) for the plane.
+- Layers 1 and 2 are removed in mode 7.
+- The plane's colour index is the CGRAM index directly (8 bpp, no palette
+  bits). Colour math on the plane uses CGADSUB bit 0.
+- D for the sub-screen is 32 if $2130 bit 1 is set, else 0 (gfx.cpp L308-330).
+  Only relative order matters here, so the code uses D only through the table.
+
+Not in this step: BG2 EXTBG ($2133 bit 6; depths D+3 and D+11), mosaic,
+and window masks on the plane.
+
+ASSUMPTIONs:
+- Mode 7 values are read when the line is drawn, not captured per output row
+  as snes9x does (gfx.cpp L271-296). They differ only if a register changes
+  between the line event and the draw.
+- The renderer reads M7SEL from the register file, so the PPU keeps every
+  write to $2100-$2133 there. Check with `grep -n "regs" core/src/ppu/mod.rs`.
+
+Open: DrawOBJS sets GFX.Z1 = 2. The sprite pixel writer's depth compare is not
+yet relayed. The ordering uses only Z2.

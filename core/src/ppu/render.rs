@@ -26,6 +26,7 @@ const BG3SC: u16 = 0x2109;
 const BG12NBA: u16 = 0x210B;
 const BG34NBA: u16 = 0x210C;
 const OBSEL: u16 = 0x2101;
+const M7SEL: u16 = 0x211A;
 
 /// TM bits 0-2 enable BG1-BG3 on the main screen; bit 4 enables sprites.
 const MAIN_SCREEN_ENABLE: u16 = 0x212C;
@@ -87,6 +88,17 @@ const ORDER_BG3_TOP: [Step; 10] = [
     Step::Obj(1),
     Step::Obj(0),
     Step::Bg(2, false),
+];
+
+/// Mode 7 front to back. The plane is depth D+7 (tileimpl.h L513-522,
+/// gfx.cpp L413-418); sprites are D+4+4p (gfx.cpp L785). With D = 32 the
+/// plane sits between OBJ 1 (40) and OBJ 0 (36).
+const ORDER_MODE7: [Step; 5] = [
+    Step::Obj(3),
+    Step::Obj(2),
+    Step::Obj(1),
+    Step::Bg(0, false),
+    Step::Obj(0),
 ];
 
 /// Output row to BG line offset. snes9x stores VOffset + 1 for every BG
@@ -218,6 +230,19 @@ fn scaled(colour: u16, brightness: u8) -> u16 {
     channel(0) | (channel(5) << 5) | (channel(10) << 10)
 }
 
+/// Mode 7: the plane is the only BG layer, so its pixel stands in for layer 0
+/// at priority clear, and layers 1 and 2 are removed.
+fn mode7_override(
+    raw: [Option<(u8, bool)>; 3],
+    plane: Option<&[Option<u8>; FB_WIDTH]>,
+    x: usize,
+) -> [Option<(u8, bool)>; 3] {
+    match plane {
+        None => raw,
+        Some(row) => [row[x].map(|index| (index, false)), None, None],
+    }
+}
+
 fn put_pixel(fb: &mut [u8], x: usize, word: u16) {
     let [low, high] = word.to_le_bytes();
     fb[x * 2] = low;
@@ -236,7 +261,7 @@ fn fill_row(fb: &mut [u8], word: u16) {
 fn front_pixel(
     raw: &[Option<(u8, bool)>; 3],
     obj: Option<ObjPixel>,
-    order: &[Step; 10],
+    order: &[Step],
     mask: u8,
 ) -> Option<(Source, u8)> {
     order.iter().find_map(|&step| match step {
@@ -351,7 +376,15 @@ impl Ppu {
         let fixed = self.fixed_colour;
         let backdrop = cgram_word(&self.cgram, 0);
         let layers = self.mode1_layers();
-        let order = if (bgmode & BGMODE_BG3_TOP) != 0 {
+        // Mode 7: this line's plane pixels, from the mode 7 registers.
+        let plane = if (bgmode & 0x07) == 7 {
+            Some(self.m7.row(self.vram.as_slice(), self.reg(M7SEL), line))
+        } else {
+            None
+        };
+        let order: &[Step] = if (bgmode & 0x07) == 7 {
+            &ORDER_MODE7
+        } else if (bgmode & BGMODE_BG3_TOP) != 0 {
             &ORDER_BG3_TOP
         } else {
             &ORDER_NORMAL
@@ -374,7 +407,7 @@ impl Ppu {
             fb.fill(0);
             return;
         }
-        if (bgmode & 0x07) != 1 {
+        if (bgmode & 0x07) != 1 && (bgmode & 0x07) != 7 {
             fill_row(fb, scaled(backdrop, brightness));
             return;
         }
@@ -388,6 +421,7 @@ impl Ppu {
                 layers[1].sample(vram, x, line),
                 layers[2].sample(vram, x, line),
             ];
+            let raw = mode7_override(raw, plane.as_ref(), x);
             let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
             let main = front_pixel(&raw, obj_pixel, order, main_mask);
             let sub = if sub_layers {
@@ -1177,5 +1211,77 @@ mod bg_line_offset_tests {
         let vram = vram_with_solid_row(0);
         let layer = make_layer(255);
         assert!(layer.sample(&vram, 0, 0).is_some());
+    }
+}
+
+#[cfg(test)]
+mod mode7_render_tests {
+    use super::*;
+
+    fn set_colour(p: &mut Ppu, index: u8, colour: u16) {
+        p.write(CGADD, index);
+        p.write(CGDATA, colour as u8);
+        p.write(CGDATA, (colour >> 8) as u8);
+    }
+
+    /// Writes a mode 7 register pair: the low byte first, then the high byte.
+    fn set_pair(p: &mut Ppu, addr: u16, value: u16) {
+        p.write(addr, value as u8);
+        p.write(addr, (value >> 8) as u8);
+    }
+
+    fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
+        let i = (y * FB_WIDTH + x) * 2;
+        u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
+    }
+
+    /// Identity matrix, mode 7, plane enabled on the main screen.
+    fn plane_scene() -> Ppu {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x7C00);
+        set_pair(&mut p, M7A, 0x0100);
+        set_pair(&mut p, M7D, 0x0100);
+        p.write(BGMODE, 0x07);
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        p
+    }
+
+    #[test]
+    fn mode7_plane_draws_over_the_backdrop() {
+        let mut p = plane_scene();
+        set_colour(&mut p, 5, 0x001F);
+        // Plane pixel (0, 1): tile 0, column 0, row 1 -> VRAM byte 1 + 16.
+        p.vram.bytes_mut()[17] = 5;
+        p.write(INIDISP, 0x0F);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x001F);
+        assert_eq!(pixel(&p, 1, 0), 0x7C00);
+    }
+
+    /// Sprite 0 at (0, 0), tile 1, colour 1, with the given OAM attribute, over
+    /// the plane pixel at (0, 0) (colour 5). Returns the pixel at (0, 0).
+    fn sprite_over_plane(attr: u8) -> u16 {
+        let mut p = plane_scene();
+        set_colour(&mut p, 5, 0x001F);
+        set_colour(&mut p, 129, 0x03E0);
+        p.vram.bytes_mut()[17] = 5;
+        // Sprite tile 1 at OBSEL base 0: 4bpp, plane 0 set on row 0.
+        p.vram.bytes_mut()[0x20] = 0xFF;
+        p.write(OAMADDH, 0);
+        p.write(OAMADDL, 0);
+        for byte in [0x00, 0x00, 0x01, attr] {
+            p.write(OAMDATA, byte);
+        }
+        p.write(MAIN_SCREEN_ENABLE, 0x11);
+        p.write(INIDISP, 0x0F);
+        p.render_line(0);
+        pixel(&p, 0, 0)
+    }
+
+    #[test]
+    fn sprites_sort_against_the_mode7_plane_by_priority() {
+        // Priority 2 (depth 44) is above the plane (39); priority 0 (36) is below.
+        assert_eq!(sprite_over_plane(0x20), 0x03E0);
+        assert_eq!(sprite_over_plane(0x00), 0x001F);
     }
 }
