@@ -59,10 +59,12 @@ pub struct Spc700 {
 }
 
 impl Spc700 {
-    /// Zeroes every register, then loads PC from the reset vector at $FFFE.
-    /// ASSUMPTION: the reference gives no power-on register values, so zero is used.
+    /// Zeroes every register, sets PSW to $02 as snes9x does (smp.cpp L35-66),
+    /// then loads PC from the reset vector at $FFFE.
+    /// ASSUMPTION: power-on values are taken from snes9x's reset, not from hardware.
     pub fn reset(&mut self, bus: &mut dyn SpcBus) {
         *self = Self::default();
+        self.psw = 0x02;
         let lo = bus.read(0xFFFE);
         let hi = bus.read(0xFFFF);
         self.pc = u16::from_le_bytes([lo, hi]);
@@ -881,5 +883,27 @@ mod tests {
         ram.put(0xFFFE, &[0x34, 0x12]);
         cpu.reset(&mut ram);
         assert_eq!(cpu.pc, 0x1234);
+    }
+}
+
+#[cfg(test)]
+mod psw_reset_tests {
+    use super::*;
+
+    struct Blank;
+
+    impl SpcBus for Blank {
+        fn read(&mut self, _addr: u16) -> u8 {
+            0
+        }
+
+        fn write(&mut self, _addr: u16, _value: u8) {}
+    }
+
+    #[test]
+    fn reset_sets_psw_to_the_snes9x_value() {
+        let mut cpu = Spc700::default();
+        cpu.reset(&mut Blank);
+        assert_eq!(cpu.psw, 0x02);
     }
 }

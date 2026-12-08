@@ -1275,3 +1275,18 @@ Test changes (stated):
 - Unchanged and passing: `scroll_view_reports_combined_values`, `scroll_registers_combine_low_then_high_bytes`, `wide_map_puts_the_second_column_at_0x800`, `tall_map_puts_the_second_row_at_0x800`, `tile_flips_mirror_horizontal_and_vertical`.
 
 Counts at this commit: 540 Rust, 125 pytest.
+
+## Output row mapping and the BG line offset
+
+- snes9x renders output row C during hardware scanline C+1 (`ppu.h` L10, `FIRST_VISIBLE_LINE 1`; `cpuexec.cpp` L407–408, `RenderLine(V_Counter - FIRST_VISIBLE_LINE)`). Scanline 0 is never rendered.
+- This core renders output row C during scanline C. `BG_LINE_OFFSET = 1` in `render.rs` makes BG layers read map line C+1, matching snes9x's labelling (commit `817a868`).
+- Sprites are not offset: the top line is Y (settled).
+- snes9x marks its HDMA and render-start constants `FIXME: not true` (`snes9x.h` L91–95). The per-line timing gap in the README is labelling only. An earlier claim that HDMA lands one row low was wrong.
+- ASSUMPTION: the BG offset is the only row-labelling difference that affects output. Verified only on Super Bomberman 2 and Super Mario World.
+
+## PSW reset: snes9x value $02
+
+- snes9x `SMP::reset()` (`smp.cpp` L35-66) sets `p = 0x02`, which is Z set. Our reset zeroed every register, so PSW was `$00` after reset. `Spc700::reset` now sets PSW to `$02` after zeroing the rest.
+- ASSUMPTION: the power-on values come from snes9x's reset, not from hardware. The chip's power-on PSW is not verified.
+- The IPL does not depend on the reset PSW. Its first conditional branch (`BNE` in the zero loop) follows `DEC X`, which sets the flags it reads.
+- Test added: `psw_reset_tests::reset_sets_psw_to_the_snes9x_value`.
