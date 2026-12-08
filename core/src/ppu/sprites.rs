@@ -2,19 +2,25 @@
 //!
 //! Part 1 decoded OAM and worked out which lines a sprite covers. Part 2a adds
 //! the per-line selection with its limits, the tile addressing from OBSEL, and
-//! the flip arithmetic. These are pure functions over OAM bytes and register
-//! values. Reading sprite pixels and drawing them is in `render.rs` (part 2b).
+//! the flip arithmetic. Selection follows snes9x's normal path (gfx.cpp
+//! SetupOBJ and DrawOBJS). These are pure functions over OAM bytes and register
+//! values. Reading sprite pixels and drawing them is in `render.rs`.
 //!
 //! Every rule marked ASSUMPTION is also listed in RUST-NOTES.md.
 
 /// Sprites in OAM. The low table holds four bytes per sprite.
 pub const SPRITE_COUNT: usize = 128;
+
 /// The high table starts after the 512-byte low table.
 const HIGH_TABLE: usize = 0x200;
-/// Sprites that may be drawn on one line (range limit). ASSUMPTION: the first
-/// 32 in range, in OAM order, are the candidates.
+
+/// Sprites that may be listed on one line (range limit). snes9x SetupOBJ
+/// (gfx.cpp L571, L620).
 pub const MAX_PER_LINE: usize = 32;
-/// Eight-pixel slices that may be drawn on one line (time limit). ASSUMPTION.
+
+/// Eight-pixel slices that may be drawn on one line (time limit). snes9x
+/// Settings.MaxSpriteTilesPerLine, default 34 (snes9x.cpp L304). ASSUMPTION
+/// that the hardware limit is the same value.
 pub const MAX_SLICES: usize = 34;
 
 /// (small, large) width and height in pixels for each OBSEL size select
@@ -90,25 +96,49 @@ pub fn row_on_line(sprite: &Sprite, select: u8, line: usize) -> Option<usize> {
     (row < height).then_some(row)
 }
 
+/// Horizontal gate and clipped slice count, snes9x SetupOBJ normal path
+/// (gfx.cpp L602-613). Returns None when the sprite is off screen horizontally.
+/// X -256 is read as 0 (L603-604).
+fn visible_slices(x: i16, width: usize) -> Option<usize> {
+    let hpos = if x == -256 { 0 } else { i32::from(x) };
+    let w = i32::try_from(width).unwrap_or(i32::MAX);
+    if hpos <= -w || hpos > 256 {
+        return None;
+    }
+    let slices = if hpos < 0 {
+        (w + hpos + 7) >> 3
+    } else if hpos + w > 255 {
+        (256 - hpos + 7) >> 3
+    } else {
+        w >> 3
+    };
+    Some(slices as usize)
+}
+
 /// The sprites kept for one line, in OAM order, and the two overflow flags
 /// (STAT77 bit 6 and bit 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineSprites {
-    /// OAM indices of the kept sprites. Only the first `count` are valid.
+    /// OAM indices of the sprites drawn on this line, in OAM order. Only the
+    /// first `count` are valid. Sprites skipped by the slice budget are not
+    /// here.
     pub indices: [u8; MAX_PER_LINE],
     pub count: usize,
-    /// True when a 33rd sprite is in range (STAT77 bit 6).
+    /// True when a 33rd on-screen sprite is in range (STAT77 bit 6).
     pub range_over: bool,
-    /// True when a sprite was dropped for the slice limit (STAT77 bit 7).
+    /// True when the listed sprites use more than 34 slices (STAT77 bit 7).
     pub time_over: bool,
 }
 
-/// Works out which sprites are kept on `line` and which overflow flags it sets.
+/// Works out which sprites are drawn on `line` and which overflow flags it sets.
 ///
-/// Sprites are visited in OAM order. Every sprite in range counts toward the
-/// range limit, whatever its X position (ASSUMPTION). A kept sprite must also
-/// fit in the slice budget. The first sprite that does not fit sets the time
-/// flag, and every later sprite on the line is dropped too (ASSUMPTION).
+/// Follows snes9x's normal path. Sprites are visited in OAM order. Only sprites
+/// on screen horizontally are listed, and only they count toward the range
+/// limit of 32 (ASSUMPTION: snes9x behaviour, not checked on hardware).
+/// The time flag is set when the listed sprites use more than 34 slices.
+/// Drawing skips leading sprites until the rest fit: a sprite is drawn only
+/// when the slices of the listed sprites after it sum to less than 34
+/// (snes9x DrawOBJS, gfx.cpp L762-771).
 pub fn sprites_on_line(oam: &[u8], select: u8, line: usize) -> LineSprites {
     let mut out = LineSprites {
         indices: [0; MAX_PER_LINE],
@@ -116,27 +146,38 @@ pub fn sprites_on_line(oam: &[u8], select: u8, line: usize) -> LineSprites {
         range_over: false,
         time_over: false,
     };
-    let mut in_range = 0;
-    let mut slices = 0;
+    let mut listed = [0u8; MAX_PER_LINE];
+    let mut costs = [0u8; MAX_PER_LINE];
+    let mut listed_count = 0;
     for index in 0..SPRITE_COUNT {
         let sprite = decode(oam, index);
         if row_on_line(&sprite, select, line).is_none() {
             continue;
         }
-        if in_range == MAX_PER_LINE {
+        let (width, _) = size_of(select, sprite.large);
+        let Some(slices) = visible_slices(sprite.x, width) else {
+            continue;
+        };
+        if listed_count == MAX_PER_LINE {
             out.range_over = true;
             break;
         }
-        in_range += 1;
-        let (width, _) = size_of(select, sprite.large);
-        let cost = width / 8;
-        if out.time_over || slices + cost > MAX_SLICES {
-            out.time_over = true;
-            continue;
+        listed[listed_count] = index as u8;
+        costs[listed_count] = slices as u8;
+        listed_count += 1;
+    }
+    let total: usize = costs[..listed_count]
+        .iter()
+        .map(|&cost| usize::from(cost))
+        .sum();
+    out.time_over = total > MAX_SLICES;
+    let mut remaining = total;
+    for (&index, &cost) in listed.iter().zip(costs.iter()).take(listed_count) {
+        remaining -= usize::from(cost);
+        if remaining < MAX_SLICES {
+            out.indices[out.count] = index;
+            out.count += 1;
         }
-        slices += cost;
-        out.indices[out.count] = index as u8;
-        out.count += 1;
     }
     out
 }
@@ -336,9 +377,41 @@ mod tests {
     }
 
     #[test]
+    fn clipped_sprites_cost_only_their_visible_slices() {
+        // 16 wide, 4 pixels off the left edge: 12 visible, two slices.
+        assert_eq!(visible_slices(-4, 16), Some(2));
+        // 12 pixels off the left edge: 4 visible, one slice.
+        assert_eq!(visible_slices(-12, 16), Some(1));
+        // At X 250, a 16-wide sprite shows 6 pixels: one slice.
+        assert_eq!(visible_slices(250, 16), Some(1));
+        // X -256 is read as 0 (snes9x L603-604): 8 wide, one slice.
+        assert_eq!(visible_slices(-256, 8), Some(1));
+        // Eight pixels off the left edge of an 8-wide sprite: off screen.
+        assert_eq!(visible_slices(-8, 8), None);
+        assert_eq!(visible_slices(-7, 8), Some(1));
+    }
+
+    #[test]
+    fn off_screen_sprites_are_not_listed_and_do_not_count() {
+        // X -16 with the high bit set: a small sprite spans -16 to -9, so it is
+        // off screen and is not listed. All 128 sprites are set this way, so
+        // none is on screen. Zeroed entries would sit at X 0 and be listed.
+        let mut oam = vec![0u8; OAM_LEN];
+        for index in 0..SPRITE_COUNT {
+            oam[index * 4] = 0xF0;
+            oam[HIGH_TABLE + index / 4] |= 0x01 << ((index % 4) * 2);
+        }
+        let line = sprites_on_line(&oam, 0, 0);
+        assert_eq!(line.count, 0);
+        assert!(!line.range_over);
+        assert!(!line.time_over);
+    }
+
+    #[test]
     fn thirty_two_sprites_fill_a_line_and_a_thirty_third_sets_range_over() {
-        // Zeroed OAM puts every sprite at Y 0, so all 128 are in range on line
-        // 0. Small sprites cost one slice each, so 32 fit the time limit.
+        // Zeroed OAM puts every sprite at X 0 and Y 0, so all 128 are on screen
+        // and in range on line 0. Small sprites cost one slice each, so 32 fit
+        // the time limit.
         let oam = vec![0u8; OAM_LEN];
         let line = sprites_on_line(&oam, 0, 0);
         assert_eq!(line.count, MAX_PER_LINE);
@@ -364,13 +437,18 @@ mod tests {
     }
 
     #[test]
-    fn slice_limit_keeps_34_slices_and_sets_time_over_on_the_next() {
+    fn slice_limit_skips_leading_sprites_until_the_rest_fit() {
         // Large sprites are two slices wide: 17 of them use all 34 slices.
         let fits = sprites_on_line(&large_on_line_zero(17), 0, 0);
         assert_eq!(fits.count, 17);
+        assert_eq!(fits.indices[0], 0);
         assert!(!fits.time_over);
+        // 18 use 36 slices. Sprite 0 is skipped: after it, 34 slices remain,
+        // which is not under 34. Sprites 1-17 are drawn.
         let over = sprites_on_line(&large_on_line_zero(18), 0, 0);
         assert_eq!(over.count, 17);
+        assert_eq!(over.indices[0], 1);
+        assert_eq!(over.indices[16], 17);
         assert!(over.time_over);
         assert!(!over.range_over);
     }

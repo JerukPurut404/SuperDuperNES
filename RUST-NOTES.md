@@ -1290,3 +1290,23 @@ Counts at this commit: 540 Rust, 125 pytest.
 - ASSUMPTION: the power-on values come from snes9x's reset, not from hardware. The chip's power-on PSW is not verified.
 - The IPL does not depend on the reset PSW. Its first conditional branch (`BNE` in the zero loop) follows `DEC X`, which sets the flags it reads.
 - Test added: `psw_reset_tests::reset_sets_psw_to_the_snes9x_value`.
+
+## Sprite selection: snes9x normal path
+
+Source: snes9x `SetupOBJ` normal path (`gfx.cpp` L571, L578-584, L602-615, L620), `DrawOBJS` (L762-771), and `Settings.MaxSpriteTilesPerLine` default 34 (`snes9x.cpp` L304).
+
+- A sprite is listed on a line only if it overlaps the screen horizontally: `HPos > -W && HPos <= 256`, with X -256 read as 0. Off-screen sprites do not count toward the 32-sprite range limit or the slice budget.
+- Slices for a listed sprite are clipped: `(W + HPos + 7) >> 3` when HPos < 0, `(256 - HPos + 7) >> 3` when HPos + W > 255, otherwise `W >> 3`.
+- The time flag (STAT77 bit 7) is set when the listed sprites use more than 34 slices. Listed sprites are kept in OAM order, up to 32. A 33rd on-screen sprite sets the range flag (bit 6).
+- Drawing: a listed sprite is drawn only when the slices of the listed sprites after it sum to less than 34. Leading sprites are skipped first. The earlier rule, which dropped every sprite after the first over-budget one, is replaced.
+- Overlap is unchanged: the lowest OAM index among drawn sprites wins.
+- Not implemented: the `FirstSprite + Y` branch (OAM priority rotation, `$2103` bit 7). The `if` that selects it has not been relayed. The normal path is used.
+- ASSUMPTION: snes9x's flag and budget rules match the hardware. Not checked on hardware or a test ROM.
+- ASSUMPTION: the range flag counts only horizontally visible sprites, as snes9x does.
+
+Test changes (stated):
+- `slice_limit_keeps_34_slices_and_sets_time_over_on_the_next` is renamed `slice_limit_skips_leading_sprites_until_the_rest_fit`. Its 18-sprite case still gives 17 drawn, but the drawn set is now sprites 1-17, not 0-16.
+- New: `off_screen_sprites_are_not_listed_and_do_not_count`, `clipped_sprites_cost_only_their_visible_slices`.
+  The off-screen test first set only 40 sprites. Sprites 40-127 were zeroed (X 0, Y 0), so they were on screen and listed. The 32-and-range-flag result was correct for that OAM. The setup now places all 128 sprites off screen.
+
+Counts at this commit: 543 Rust, 125 pytest.
