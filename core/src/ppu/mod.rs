@@ -3,17 +3,18 @@
 //! This step covers the CPU- and DMA-visible addresses $2100-$213F, except the
 //! registers that need rendering or the H/V counters. Like `sysregs.rs` and
 //! `dma.rs`, it has no bus or scheduler dependency. The bus routes addresses
-//! here in milestone 7b.
+//! here in milestone 7b. Mode 7 registers live in `mode7.rs` (milestone 7g-i).
 //!
 //! Every rule marked ASSUMPTION is also listed in RUST-NOTES.md.
-
 pub mod colour;
 pub mod memory;
+pub mod mode7;
 pub mod render;
 pub mod sprites;
 
 use crate::state::{StateError, StateReader, StateWriter};
 use memory::{Cgram, Oam, Vram, OAM_BYTES, VRAM_WORD_MASK};
+use mode7::Mode7;
 
 pub const REG_FIRST: u16 = 0x2100;
 /// Last write-only register ($2133).
@@ -34,6 +35,10 @@ pub const VMDATAL: u16 = 0x2118;
 pub const VMDATAH: u16 = 0x2119;
 pub const M7A: u16 = 0x211B;
 pub const M7B: u16 = 0x211C;
+pub const M7C: u16 = 0x211D;
+pub const M7D: u16 = 0x211E;
+pub const M7X: u16 = 0x211F;
+pub const M7Y: u16 = 0x2120;
 pub const CGADD: u16 = 0x2121;
 pub const CGDATA: u16 = 0x2122;
 pub const COLDATA: u16 = 0x2132;
@@ -42,7 +47,9 @@ pub const MPYM: u16 = 0x2135;
 pub const MPYH: u16 = 0x2136;
 pub const OAMDATAREAD: u16 = 0x2138;
 pub const CGDATAREAD: u16 = 0x213B;
+
 pub const BG1HOFS: u16 = 0x210D;
+pub const BG1VOFS: u16 = 0x210E;
 /// Last BG scroll register ($2114, BG4VOFS).
 pub const BG4VOFS: u16 = 0x2114;
 /// BG1HOFS through BG4VOFS: eight write-twice scroll registers.
@@ -71,9 +78,8 @@ pub struct Ppu {
     oam_addr: usize,
     /// Even low-table byte waiting for its odd partner.
     oam_low: Option<u8>,
-    m7_latch: u8,
-    m7a: i16,
-    m7b: i8,
+    /// Mode 7 matrix, centre, offsets and the shared latch.
+    m7: Mode7,
     /// Set by frame events: true from V-blank start until line 0.
     in_vblank: bool,
     /// STAT77 bit 6: more than 32 sprites on a line. Frame state.
@@ -108,9 +114,7 @@ impl Default for Ppu {
             oam: Oam::default(),
             oam_addr: 0,
             oam_low: None,
-            m7_latch: 0,
-            m7a: 0,
-            m7b: 0,
+            m7: Mode7::default(),
             in_vblank: false,
             range_over: false,
             time_over: false,
@@ -133,6 +137,9 @@ impl Ppu {
         if (REG_FIRST..=WRITE_REG_LAST).contains(&addr) {
             self.regs[reg_index(addr)] = value;
             if (BG1HOFS..=BG4VOFS).contains(&addr) {
+                if addr == BG1HOFS || addr == BG1VOFS {
+                    self.m7.write_offset(addr, value);
+                }
                 self.write_scroll(addr, value);
                 return;
             }
@@ -145,14 +152,7 @@ impl Ppu {
             VMADDH => self.set_vram_high(value),
             VMDATAL => self.write_vram(false, value),
             VMDATAH => self.write_vram(true, value),
-            M7A => {
-                self.m7a = i16::from_le_bytes([self.m7_latch, value]);
-                self.m7_latch = value;
-            }
-            M7B => {
-                self.m7b = value as i8;
-                self.m7_latch = value;
-            }
+            M7A..=M7Y => self.m7.write_matrix(addr, value),
             CGADD => {
                 self.cgram_index = value;
                 self.cgram_write_low = None;
@@ -166,7 +166,7 @@ impl Ppu {
 
     /// Side-effect-free read. `None` means open bus for the bus to fill in.
     pub fn peek(&self, addr: u16) -> Option<u8> {
-        let product = self.product().to_le_bytes();
+        let product = self.m7.product().to_le_bytes();
         match addr {
             MPYL => Some(product[0]),
             MPYM => Some(product[1]),
@@ -230,6 +230,7 @@ impl Ppu {
 
     /// Scroll registers take a low byte, then a high byte; only bits 1-0 of
     /// the high byte count. ASSUMPTION: each register has its own flip-flop.
+    /// Relay conflict noted in RUST-NOTES.md (shared BGnxOFSbyte in snes9x).
     fn write_scroll(&mut self, addr: u16, value: u8) {
         let slot = usize::from(addr - BG1HOFS);
         if let Some(low) = self.scroll_low[slot].take() {
@@ -241,11 +242,6 @@ impl Ppu {
 
     fn reg(&self, addr: u16) -> u8 {
         self.regs[reg_index(addr)]
-    }
-
-    /// Signed 16 x 8 product, read as 24 bits from $2134-$2136.
-    fn product(&self) -> i32 {
-        i32::from(self.m7a) * i32::from(self.m7b)
     }
 
     fn set_oam_low(&mut self, value: u8) {
@@ -355,9 +351,7 @@ impl Ppu {
         w.put_u16(self.oam_addr as u16);
         put_opt(w, self.oam_low);
         write_from(w, self.oam.as_slice());
-        w.put_u8(self.m7_latch);
-        w.put_u16(self.m7a as u16);
-        w.put_u8(self.m7b as u8);
+        self.m7.save(w);
         w.put_bool(self.in_vblank);
         w.put_bool(self.range_over);
         w.put_bool(self.time_over);
@@ -386,9 +380,7 @@ impl Ppu {
         }
         ppu.oam_low = get_opt(r)?;
         read_into(r, ppu.oam.bytes_mut())?;
-        ppu.m7_latch = r.get_u8()?;
-        ppu.m7a = r.get_u16()? as i16;
-        ppu.m7b = r.get_u8()? as i8;
+        ppu.m7 = Mode7::parse(r)?;
         ppu.in_vblank = r.get_bool()?;
         ppu.range_over = r.get_bool()?;
         ppu.time_over = r.get_bool()?;
@@ -587,6 +579,21 @@ mod tests {
     }
 
     #[test]
+    fn mode7_registers_are_routed_through_the_ppu() {
+        let mut p = Ppu::default();
+        p.write(M7A, 0x03);
+        p.write(M7A, 0x00);
+        p.write(M7B, 0x02);
+        assert_eq!(p.peek(MPYL), Some(0x06));
+        // A BG1HOFS write sets the shared latch, so the next M7A low byte is 0x55.
+        p.write(BG1HOFS, 0x55);
+        p.write(M7A, 0x01);
+        // A = 0x0155 and B's high byte is 2, so the product is 0x02AA.
+        assert_eq!(p.peek(MPYL), Some(0xAA));
+        assert_eq!(p.peek(MPYM), Some(0x02));
+    }
+
+    #[test]
     fn ppu_state_round_trips() {
         let mut p = Ppu::default();
         p.write(VMAIN, 0x81);
@@ -601,7 +608,6 @@ mod tests {
         p.write(M7A, 0x12);
         p.write(M7B, 0xFD);
         p.write(COLDATA, 0xA5);
-
         let mut w = StateWriter::new();
         p.save(&mut w);
         let mut r = StateReader::new(w.into_bytes());

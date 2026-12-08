@@ -1168,3 +1168,40 @@ aircraft sprite showed above the top letterbox bar at output row 0.
   assertion was relaxed.
 - Play test (not hardware): the Super Bomberman 2 intro sprite sliver and the
   main-menu pink stripe are gone after this change.
+
+## Milestone 7g-i: mode 7 registers and live multiply
+
+Stored in core/src/ppu/mode7.rs:
+- $211B-$2120 (A, B, C, D, centre X, centre Y): each write takes the shared
+  latch as its low byte and the written byte as its high byte, then becomes
+  the latch (snes9x ppu.cpp L574-577, relayed).
+- $210D and $210E also set the mode 7 offsets from the same latch, and become
+  the latch (ppu.cpp L462-474, relayed).
+- $2134-$2136: signed 16 x 8 product of A and the high byte of B, computed from
+  the current registers on every read. An earlier note called this stale; that
+  was wrong, because snes9x recomputes whenever A or B changed since the last read.
+
+Not in this step: M7SEL decode, 13-bit sign extension of centre and offsets,
+rendering (7g-ii, 7g-iii).
+
+Save chunk: the PPU chunk carries the mode 7 block (latch byte, then eight
+16-bit values: A, B, C, D, centre X, centre Y, H offset, V offset). STATE_VERSION 20 -> 21.
+
+Closed by relay:
+- Mode 7 VRAM layout ASSUMPTION: VRAM1 = Memory.VRAM + 1 (tileimpl.h L541, L650).
+  Map bytes at even addresses, pixel bytes at odd addresses.
+- BG1 mode 7 depth is D+7, fixed (tileimpl.h L513-522; gfx.cpp L413-418).
+  The value of D is not yet relayed (needed for 7g-iii).
+
+Corrections, not yet changed in code:
+- The per-register BG scroll flip-flop (ASSUMPTION in ppu/mod.rs write_scroll)
+  conflicts with the relayed shared BGnxOFSbyte for $210D and $210E. Fix after
+  the $210F-$2114 handlers are relayed.
+- BG1HOFS low three bits: snes9x takes them from the old HOffset bits 8-10
+  (ppu.cpp L462-467), not from the latch. Same follow-up.
+
+ASSUMPTION list for this step:
+- The shared latch covers $210D, $210E and $211B-$2120 only. BG2-BG4 scroll
+  writes are treated as not touching it, until ppu.cpp $210F-$2114 is relayed.
+- The product uses the high byte of matrix B as a signed multiplier (snes9x
+  MatrixB >> 8).
