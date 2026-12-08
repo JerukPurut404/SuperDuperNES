@@ -31,9 +31,8 @@ Current snapshot, as of commit `11d5957`:
 - Super Mario World boots, produces audio, draws its title screen with sprites
   and shows the Nintendo logo. The circle transition is still missing.
 - Super Bomberman 2 (USA) gets past its black screen and plays audio (music and
-  sound effects). Two visual faults remain: a black band with a small sprite
-  visible near the top of the intro, and a pink stripe on the main menu. Their
-  causes are not yet confirmed.
+  sound effects). The intro sprite sliver and the main-menu stripe were fixed by
+  the BG vertical offset change. The intro's mode 7 scene is still missing.
 
 ## Layout
 
@@ -55,7 +54,7 @@ Current snapshot, as of commit `11d5957`:
 - **Deterministic scheduling.** Events are ordered by absolute master-clock
   time and insertion sequence.
 - **Save states are versioned data.** They use the `SDNESv01` magic,
-  `STATE_VERSION` 19, and length-prefixed chunks:
+  `STATE_VERSION` 20, and length-prefixed chunks:
   `CPU `, `BUS `, `SREG`, `DMA `, `PPU `, `APU ` and `SCHD`.
 - **Python is the frontend boundary.** The desktop application talks to the
   core only through the PyO3 `sdnes.Machine` API.
@@ -73,6 +72,7 @@ Current snapshot, as of commit `11d5957`:
 - [x] Versioned, transactional save states
 - [x] PPU registers and VRAM/CGRAM/OAM ports
 - [x] Background mode 1 rendering into a 256×224 BGR555 framebuffer
+- [x] BG vertical offset of output row + 1, as in snes9x
 - [x] Sprite (OBJ) rendering with the OBSEL size and name-base settings
 - [x] Background and sprite layers gated by TM (main screen) and TS (subscreen)
 - [x] Wide and tall background maps
@@ -86,14 +86,14 @@ Current snapshot, as of commit `11d5957`:
 
 ## Known gaps
 
-- [ ] Super Bomberman 2 intro: black band near the top with a small sprite
-      visible (from about frame 240). Colour math is not the cause (the
-      math-off comparison matched the normal run). Cause not yet found.
-- [ ] Super Bomberman 2 main menu: pink stripe. Not yet located or diagnosed.
+- [ ] Mode 7 not implemented. The Super Bomberman 2 intro scene with `BGMODE`
+      `$07` (about frames 1369-1752) is black.
 - [ ] Super Mario World circle transition missing. Cause not confirmed.
 - [ ] Per-line window writes on the title screen: channel 7 HDMA (table
       `$00927C`, destination `$2126`/`$2127`) is confirmed; the game code that
       fills the table is not identified.
+- [ ] Per-line timing: output row C is drawn at hardware scanline C, but snes9x
+      draws it at C + 1 (ASSUMPTION). Per-line HDMA may land one row off.
 - [ ] Sprites: `$213E` (STAT77) read and OAM priority rotation (`$2103` bit 7)
       are deferred.
 - [ ] CGWSEL colour-math regions (bits 5-4 prevent, 7-6 clip): regions confirmed
