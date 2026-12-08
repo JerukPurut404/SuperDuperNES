@@ -89,6 +89,12 @@ const ORDER_BG3_TOP: [Step; 10] = [
     Step::Bg(2, false),
 ];
 
+/// Output row to BG line offset. snes9x stores VOffset + 1 for every BG
+/// line (gfx.cpp L271-296), and its output row C is hardware scanline C + 1.
+/// Spec correction, backed by that source and by the Super Bomberman 2
+/// letterbox geometry. OBJ does not use it: sprite rows start at the raw Y.
+const BG_LINE_OFFSET: usize = 1;
+
 /// Per-layer setup, copied from the registers once per line.
 #[derive(Clone, Copy)]
 struct Layer {
@@ -114,7 +120,7 @@ impl Layer {
         let maps_x = if (self.screen & 0x01) != 0 { 2 } else { 1 };
         let maps_y = if (self.screen & 0x02) != 0 { 2 } else { 1 };
         let px = (x + usize::from(self.hscroll)) % (maps_x * 32 * tile_size);
-        let py = (y + usize::from(self.vscroll)) % (maps_y * 32 * tile_size);
+        let py = (y + BG_LINE_OFFSET + usize::from(self.vscroll)) % (maps_y * 32 * tile_size);
 
         let tile_x = px / tile_size;
         let tile_y = py / tile_size;
@@ -615,7 +621,11 @@ mod tests {
         assert_eq!(pixel(&p, 0, 1), 0x7C00);
         assert_eq!(pixel(&p, 7, 1), 0x03E0);
 
-        // Vertical flip on tile 1 moves its top row to the bottom.
+        // Output row r reads BG line r + 1 (BG_LINE_OFFSET). VOFS 1023 is -1 in
+        // 10 bits, so output row r reads tile row r, as this test was written.
+        p.write(0x210E, 0xFF); // BG1VOFS low
+        p.write(0x210E, 0x03); // BG1VOFS high: 1023
+                               // Vertical flip on tile 1 moves its top row to the bottom.
         poke_words(&mut p, 0x0000, &[0x8001]);
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x7C00);
@@ -1109,5 +1119,63 @@ mod tests {
             panic!("parse failed");
         };
         assert!(q.range_over && q.time_over);
+    }
+}
+
+#[cfg(test)]
+mod bg_line_offset_tests {
+    use super::*;
+
+    const CHAR_BASE: usize = 0x2000;
+
+    fn make_layer(vscroll: u16) -> Layer {
+        Layer {
+            bpp: 4,
+            screen: 0x00,
+            char_base: CHAR_BASE,
+            big_tiles: false,
+            hscroll: 0,
+            vscroll,
+        }
+    }
+
+    /// Writes one little-endian VRAM word.
+    fn put_word(vram: &mut [u8], addr: usize, word: u16) {
+        let [low, high] = word.to_le_bytes();
+        vram[addr] = low;
+        vram[addr + 1] = high;
+    }
+
+    /// VRAM with tile 1 solid colour index 1, and map row `row` holding tile 1
+    /// across its 32 entries. Every other map entry is tile 0, which is empty.
+    fn vram_with_solid_row(row: usize) -> Vec<u8> {
+        let mut vram = vec![0u8; 0x10000];
+        for fy in 0..8 {
+            // Plane 0 of tile 1, row fy: all eight pixels set.
+            put_word(&mut vram, CHAR_BASE + 32 + fy * 2, 0x00FF);
+        }
+        for tx in 0..32 {
+            put_word(&mut vram, row * 64 + tx * 2, 1);
+        }
+        vram
+    }
+
+    #[test]
+    fn output_row_seven_reads_bg_line_eight() {
+        // Map row 1 covers BG lines 8-15. Output row 7 reads line 8, which is
+        // opaque. Output row 6 reads line 7, which is still tile row 0 (empty).
+        let vram = vram_with_solid_row(1);
+        let layer = make_layer(0);
+        assert!(layer.sample(&vram, 0, 7).is_some());
+        assert!(layer.sample(&vram, 0, 6).is_none());
+    }
+
+    #[test]
+    fn minus_one_scroll_puts_map_row_zero_on_output_row_zero() {
+        // A vertical scroll of 255 is -1 in a 256-line map. Output row 0 reads
+        // line 0 + 1 + 255, which wraps to 0, so it shows map row 0.
+        let vram = vram_with_solid_row(0);
+        let layer = make_layer(255);
+        assert!(layer.sample(&vram, 0, 0).is_some());
     }
 }

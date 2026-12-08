@@ -1136,3 +1136,35 @@ The relayed snes9x reset table gives PSW `$02` (Z set). This core resets PSW to 
 - `audio_dropped` and the sprite Y question remain open.
 
 Verification: `cargo test -p sdnes-core` 518 passed; `python -m pytest -q` 121 passed.
+
+## BG line offset: output row + 1 (Super Bomberman 2 intro sliver)
+
+Found while diagnosing the Super Bomberman 2 intro. A one-pixel sliver of an
+aircraft sprite showed above the top letterbox bar at output row 0.
+
+- Cause: with VOFS 1023 (-1), the renderer read map row 1023 on output row 0.
+  That tile row is empty, so the sprite behind it showed. snes9x stores
+  VOffset + 1 for every BG line (gfx.cpp L271-296), so its output row 0 reads
+  map row 0, an opaque black tile.
+- Correction: BG vertical lookup uses output row + 1 + VOFS, as
+  `BG_LINE_OFFSET` in `core/src/ppu/render.rs`. Applies to BG1-BG4 vertical
+  scroll. Sources: snes9x gfx.cpp L271-296; tileimpl.h L699-702 (mode 7 also
+  uses Line + 1).
+- Geometry check (Super Bomberman 2, frame 480): before the fix, letterbox rows
+  1-48 and 193-223, picture rows 49-192. After the fix, rows 0-47 black,
+  48-191 picture, 192-223 black, which is the 48/144/32 split of the map.
+- OBJ is unchanged. Sprite rows start at the raw OAM Y (user correction).
+- ASSUMPTION: the +1 is taken from the snes9x relay. The Super Bomberman 2
+  geometry supports it, but it has not been tested on hardware.
+- Open, not in this change: snes9x renders output row C as hardware scanline
+  C + 1 (FIRST_VISIBLE_LINE = 1). Our frame.rs renders row C at scanline C, so
+  per-line HDMA entries appear one row lower in our output than in snes9x. This
+  affects per-line effects, including the title-screen window table. Needs its
+  own change and tests.
+- Test update: `tile_flips_mirror_horizontal_and_vertical` now sets BG1VOFS to
+  1023 (-1 in 10 bits) before its vertical-flip check. Under BG_LINE_OFFSET,
+  output row r reads BG line r + 1, so the -1 keeps the test's original row
+  meaning. This is a spec correction backed by the same snes9x relay. No
+  assertion was relaxed.
+- Play test (not hardware): the Super Bomberman 2 intro sprite sliver and the
+  main-menu pink stripe are gone after this change.
