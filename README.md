@@ -9,7 +9,7 @@ in this repository. Users supply their own legally obtained ROM files.
 
 ## Progress
 
-**Overall:** `██████████████░░░░░░` **approximately 70%**
+**Overall:** `███████████████░░░░░` **approximately 74%**
 
 This is a rough feature-weighted estimate, not a game-compatibility score.
 
@@ -17,22 +17,19 @@ This is a rough feature-weighted estimate, not a game-compatibility score.
 |---|---:|---|
 | Core foundation | 100% | Workspace, scheduler, deterministic state, save-state container |
 | 65C816 CPU | 90% | Extensive opcode coverage, including MVN/MVP (operand order and cycle counts unverified) |
-| Bus, DMA and HDMA | 100% | LoROM and HiROM with header selection, WRAM, mirrors, DMA, HDMA and cartridge SRAM |
-| PPU | 55% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, TM/TS, colour math in the math window; modes 0 and 2–7 missing |
+| Bus, DMA, HDMA and joypad ports | 95% | LoROM and HiROM with header selection, WRAM, mirrors, general DMA, HDMA, cartridge SRAM, manual controller ports `$4016`/`$4017` (pad 2 empty by default), auto-joypad registers; `$4212` bits 0 and 6 not modelled |
+| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks, TMW/TSW, and modes 0 and 2–6 missing |
 | APU | 95% | All 256 SPC700 opcodes, original IPL boot ROM (block upload protocol), S-DSP voices, BRR, envelope and echo |
-| Desktop frontend | 60% | SDL display, SDL audio and frame loop; input and saves still pending |
+| Desktop frontend | 70% | SDL display, SDL audio, frame loop, keyboard-to-joypad mapping (Return and keypad Enter both send Start); saves, rewind and UI pending |
 | Android | 0% | Planned after the desktop frontend is usable |
 
-Current snapshot, as of commit `11d5957`:
+Current snapshot, as of commit `36e4b45`:
 
-- **518 Rust tests passing** (`cargo test -p sdnes-core`)
-- **121 pytest tests passing**
+- **562 Rust tests passing** (`cargo test -p sdnes-core`). The last full run was at `293240d`; no Rust code has changed since.
+- **127 pytest tests passing** on the current tree.
 - The repository builds and tests without any ROM present.
-- Super Mario World boots, produces audio, draws its title screen with sprites
-  and shows the Nintendo logo. The circle transition is still missing.
-- Super Bomberman 2 (USA) gets past its black screen and plays audio (music and
-  sound effects). The intro sprite sliver and the main-menu stripe were fixed by
-  the BG vertical offset change. The intro's mode 7 scene is still missing.
+- **Super Bomberman 2 (USA)** is playable. Buttons and gameplay were confirmed in the desktop window.
+- **Super Mario World (USA)** boots, produces audio, draws the title screen with sprites and the Nintendo logo, plays with the keyboard, and the circle transition works. One known problem remains: a black "pick up a shell" popup (Yoshi's Island 1) is partly drawn behind sprites. See the open investigation under Known gaps.
 
 ## Layout
 
@@ -43,6 +40,7 @@ Current snapshot, as of commit `11d5957`:
 | `frontend/` | Python | Application, display, audio, input handling, UI and rewind. |
 | `desktop_platform/` | Python | Desktop file handling and input definitions. |
 | `tests/` | Python | pytest suites exercising the Rust core through the bindings. |
+| `scripts/` | Python | Diagnostic probes and analysis. Not yet tracked in git. |
 | `RUST-NOTES.md` | Markdown | Implementation notes and the list of unverified assumptions. |
 
 ## Architecture rules
@@ -54,8 +52,8 @@ Current snapshot, as of commit `11d5957`:
 - **Deterministic scheduling.** Events are ordered by absolute master-clock
   time and insertion sequence.
 - **Save states are versioned data.** They use the `SDNESv01` magic,
-  `STATE_VERSION` 20, and length-prefixed chunks:
-  `CPU `, `BUS `, `SREG`, `DMA `, `PPU `, `APU ` and `SCHD`.
+  `STATE_VERSION` 24, and length-prefixed chunks: `CPU `, `BUS `, `SREG`,
+  `DMA `, `PPU `, `APU ` and `SCHD`.
 - **Python is the frontend boundary.** The desktop application talks to the
   core only through the PyO3 `sdnes.Machine` API.
 - **Android remains possible.** The public core API uses plain values and byte
@@ -73,50 +71,91 @@ Current snapshot, as of commit `11d5957`:
 - [x] PPU registers and VRAM/CGRAM/OAM ports
 - [x] Background mode 1 rendering into a 256×224 BGR555 framebuffer
 - [x] BG vertical offset of output row + 1, as in snes9x
+- [x] Scroll registers share one write latch, as in snes9x; mode 7 keeps its own latch
 - [x] Sprite (OBJ) rendering with the OBSEL size and name-base settings
+- [x] Per-line sprite selection with the 32-sprite and 34-slice limits; range and time overflow flags in STAT77 (`$213E`)
 - [x] Background and sprite layers gated by TM (main screen) and TS (subscreen)
 - [x] Wide and tall background maps
-- [x] Colour math on the backdrop and BG layers, limited to the math window
+- [x] Mode 7 registers, live multiply, plane fetch with flips, centre and repeat modes, drawn as one BG1 layer
+- [x] Colour math on the backdrop, BG layers and mode 7 plane, limited to the math window
+- [x] Manual controller serial port at `$4016`/`$4017` (strobe, 16-bit serial read)
+- [x] Pad 1 auto-read sets its serial read count as snes9x does; pad 2 is empty by default and reads zero data bits
+- [x] Auto-joypad registers `$4218`–`$421F` filled each frame
 - [x] SPC700 CPU with all 256 opcodes implemented
+- [x] SPC700 power-on state as in snes9x (PSW `$02`)
 - [x] Original IPL boot ROM, following the documented block upload protocol
 - [x] S-DSP voices, BRR decoding, envelopes, noise, pitch and echo
 - [x] SDL2 display output
 - [x] SDL2 queued audio output at 32 kHz stereo
-- [x] Wall-clock-paced desktop frame loop
+- [x] Keyboard-to-joypad mapping in the desktop frontend; Return and keypad Enter both send Start
+- [x] Desktop frame loop: paced by the audio queue when audio is on, by wall-clock time when it is off
+- [x] Super Bomberman 2 (USA) playable
+- [x] Super Mario World circle transition
 
 ## Known gaps
 
-- [ ] Mode 7 not implemented. The Super Bomberman 2 intro scene with `BGMODE`
-      `$07` (about frames 1369-1752) is black.
-- [ ] Super Mario World circle transition missing. Cause not confirmed.
-- [ ] Per-line window writes on the title screen: channel 7 HDMA (table
-      `$00927C`, destination `$2126`/`$2127`) is confirmed; the game code that
-      fills the table is not identified.
-- [ ] Per-line timing: output row C is drawn at hardware scanline C, but snes9x
-      draws it at C + 1 (ASSUMPTION). Per-line HDMA may land one row off.
-- [ ] Sprites: `$213E` (STAT77) read and OAM priority rotation (`$2103` bit 7)
-      are deferred.
-- [ ] CGWSEL colour-math regions (bits 5-4 prevent, 7-6 clip): regions confirmed
-      by a second source; numeric encodings still ASSUMPTION.
-- [ ] Window selector bits (enable bit 1, invert bit 0): from the supplied
-      reference and covered by tests; no second source for the numeric
-      encodings.
-- [ ] BG/OBJ window masks, TMW and TSW
-- [ ] PPU modes 0 and 2–7, mosaic, mode 7, hi-res, interlace and
-      offset-per-tile
-- [ ] MVN/MVP operand order and cycle counts unverified against the W65C816S
-      table
+### Open investigation: Super Mario World popup
+
+The "pick up a shell" popup (Yoshi's Island 1) is drawn partly behind the
+yellow box and cloud-floor sprites. Findings so far:
+
+- [x] The white text is on BG3. Removing BG3 from the frame removes it.
+- [ ] The black box has not been traced to a layer. Single-layer renders show a
+  black fill where the reference frame shows backdrop blue, so the isolation
+  method is not yet valid. The cause of the black fill is unknown.
+- [ ] Channel 7 HDMA is running on the popup frame and writes the window
+  registers. Window 1 is empty in that frame (`WH0` `$FF`, `WH1` `$00`).
+- [ ] Writes to `$2123`, `$2124`, `$212E` and `$212F` (BG window selection,
+  TMW and TSW) are not stored, so BG window masks are not applied.
+- Probes: `scripts/popup_probe.py` (PPU state dump), `scripts/layer_probe.py`
+  (single-layer renders), `scripts/layer_analyse.py` (pixel analysis).
+
+### Other game-specific
+
+- [ ] Per-line window writes: channel 7 HDMA (table `$00927C`, destination
+  `$2126`/`$2127`) is confirmed; the game code that fills the table is not
+  identified.
+
+### Hardware and timing
+
+- [ ] `$4212` bits 0 (auto-joypad busy) and 6 (H-blank) are not modelled; the
+  register returns `$80`. Auto-joypad timing (snes9x runs it at V+3) is
+  ASSUMPTION.
+- [ ] `$421A`/`$421B` still show the pad 2 button word when pad 2 is empty;
+  snes9x writes 0. The frontend keeps pad 2 at 0, so nothing is visible yet.
+- [ ] Multitap (MP5) and pads 3 and 4 are not modelled.
+- [ ] Per-line timing: window and HDMA timing relative to scanlines is
+  unverified (ASSUMPTION).
 - [ ] Multiply/divide timing: results are set at the write; the 8- and 16-cycle
-      waits are not modelled (ASSUMPTION)
-- [ ] PSW reset value: the core resets P to `$00`; a reference table relayed
-      from snes9x shows `$02`. Correction pending as its own commit.
+  waits are not modelled (ASSUMPTION).
+- [ ] MVN/MVP operand order and cycle counts unverified against the W65C816S
+  table.
+
+### PPU
+
+- [ ] BG and OBJ window masks, TMW and TSW (`$212E`, `$212F`) are not
+  implemented. Only the colour math window is applied.
+- [ ] Mode 7: no BG2 EXTBG, mosaic, or window masks on the plane.
+- [ ] PPU modes 0 and 2–6, mosaic, hi-res, interlace and offset-per-tile.
+- [ ] Sprite OAM priority rotation (`$2103` bit 7) deferred.
+- [ ] CGWSEL colour-math regions: regions confirmed by a second source;
+  numeric encodings still ASSUMPTION.
+- [ ] Window selector bits (enable bit 1, invert bit 0): taken from the
+  supplied reference and covered by tests; no second source for the numeric
+  encodings.
+
+### Frontend and tooling
+
+- [ ] Gamepad (controller) input not supported.
 - [ ] `audio_dropped` reports large counts in headless runs. Suspected cause:
-      the headless path does not drain the audio queue. Not yet fixed.
-- [ ] Keyboard and controller input mapping
-- [ ] Save-state hotkeys and persistent SRAM files
-- [ ] Rewind and frontend UI
-- [ ] Cycle timing audit
-- [ ] Android build and frontend
+  the headless path does not drain the audio queue. Not yet fixed.
+- [ ] Python `sdnes.Machine(rom)` stays in forced blank until `start_video()`
+  is called. The fix (a README usage example, or automatic start in the
+  binding) is not decided. `HeadlessRunner` already calls it.
+- [ ] Save-state hotkeys and persistent SRAM files.
+- [ ] Rewind and frontend UI.
+- [ ] Cycle timing audit.
+- [ ] Android build and frontend.
 
 ## Build and test
 
@@ -168,15 +207,27 @@ Disable audio:
 python -m frontend.app "path/to/game.sfc" --no-audio
 ```
 
-At present, Escape or closing the window exits. Keyboard-to-joypad mapping has
-not been implemented yet.
+Keyboard controls:
+
+| Keyboard | SNES pad |
+|---|---|
+| Arrow keys | Up, Down, Left, Right |
+| Z | B |
+| X | A |
+| A | Y |
+| S | X |
+| Q | L |
+| W | R |
+| Return or keypad Enter | Start |
+| Right Shift | Select |
+| Escape or closing the window | Exit |
 
 ## Development notes
 
 See `RUST-NOTES.md` for implementation notes, design decisions and every
 unverified timing or hardware-layout assumption. Values that have not been
 checked against a reliable source are marked `ASSUMPTION` in both the code and
-the notes. Diagnostic scripts are not yet part of the repository.
+the notes. Diagnostic scripts in `scripts/` are not yet part of the repository.
 
 ## Licence
 
