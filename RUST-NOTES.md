@@ -1322,3 +1322,23 @@ Source: snes9x `S9xSetCPU` (`ppu.cpp` L1245-1250: `$4016` strobe, `$4017` writes
 - ASSUMPTION: the relayed behaviour matches hardware for standard pads. Not checked on a test ROM.
 - State: `SerialPads` is saved inside the `SREG` chunk. `STATE_VERSION` 22 -> 23.
 Counts at this commit: 556 Rust, 125 pytest.
+
+## Auto-read sets pad 1 to 16 reads (snes9x model)
+
+- Change: `SerialPads::auto_read` runs from the vblank auto-joypad path.
+  Pad 1's read count goes to 16 and pad 2's to 0. Both pads latch the
+  live button words, and the strobe is low.
+- Source: snes9x controls.cpp L3072-3073 (auto-read latches), L3102-3103
+  (a connected standard pad sets read index 16), and L2823-2830 (only a
+  rising edge on the latch resets the index). Relayed answer: a plain
+  $4016 read with no strobe still returns 1s after auto-read.
+- Evidence: scripts/gate_values.py now shows $CD = 01 on every frame in all
+  four runs, and $806E publishes 0400 (Down), 1000 (Start) and 0080 (A)
+  from frame 0. scripts/button_bits.py publishes each of the 12 buttons as
+  its own bit in $C3 and $806E, with no other bits set.
+- ASSUMPTION: auto-read happens at the start of vblank, and the latch is set
+  instantly. snes9x's own timing for this is marked FIXME in its source, and
+  hardware timing differs.
+- Pending: an empty pad 2 should return 0 data bits, as snes9x does
+  (L3135-3138). The core still returns the pad 2 word, which is 0 only
+  when the frontend sends nothing for pad 2.

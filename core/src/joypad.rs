@@ -68,6 +68,16 @@ impl SerialPads {
         }
     }
 
+    /// Auto-read at vblank, as snes9x's S9xDoAutoJoypad does for pad 1: both pads
+    /// latch, the strobe goes low, pad 1 is set to 16 reads (so later reads see
+    /// the 1s), and pad 2 stays at 0. ASSUMPTION: from snes9x controls.cpp,
+    /// not checked on hardware.
+    pub fn auto_read(&mut self, buttons: [u16; 4]) {
+        self.strobe = false;
+        self.latched = [buttons[0] & PAD_MASK, buttons[1] & PAD_MASK];
+        self.reads = [DATA_BITS, 0];
+    }
+
     /// The data bit the next read on this pad would return. Does not advance.
     fn next_bit(&self, pad: usize, buttons: [u16; 4]) -> u8 {
         if self.strobe {
@@ -223,6 +233,18 @@ mod tests {
     fn port_4017_sets_bits_four_to_two() {
         let pads = SerialPads::default();
         assert_eq!(pads.peek(JOYSER1, 0x00, [0; 4]), 0x1C);
+    }
+
+    #[test]
+    fn auto_read_sets_pad_one_to_sixteen_reads() {
+        let buttons: [u16; 4] = [0x8000, 0x4000, 0, 0];
+        let mut pads = SerialPads::default();
+        pads.auto_read(buttons);
+        assert_eq!(pads.read(JOYSER0, 0, buttons) & 1, 1);
+        assert_eq!(pads.read(JOYSER0, 0, buttons) & 1, 1);
+        // Pad 2 was not set to 16: first bit is bit 15 (clear), second is Y (set).
+        assert_eq!(pads.read(JOYSER1, 0, buttons) & 1, 0);
+        assert_eq!(pads.read(JOYSER1, 0, buttons) & 1, 1);
     }
 
     #[test]

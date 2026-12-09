@@ -219,6 +219,7 @@ impl SysRegs {
         if self.auto_joypad() {
             // ASSUMPTION: auto-read finishes instantly, so the busy bit is never set.
             self.joy = self.buttons;
+            self.serial.auto_read(self.buttons);
         }
         Requests {
             nmi: self.nmi_enabled(),
@@ -701,6 +702,17 @@ mod serial_wiring_tests {
         regs.serial_strobe(0);
         assert_eq!(regs.serial_read(0x4016, 0) & 1, 1);
         assert_eq!(regs.serial_read(0x4016, 0) & 1, 0);
+    }
+
+    #[test]
+    fn auto_joypad_sets_pad_one_to_sixteen_reads() {
+        let mut regs = SysRegs::default();
+        regs.set_buttons(0, 0x8000);
+        let _ = regs.write(NMITIMEN, 0x01);
+        let _ = regs.on_vblank_start();
+        // Without auto-read the latch is empty and this read would be 0.
+        assert_eq!(regs.serial_read(0x4016, 0) & 1, 1);
+        assert_eq!(regs.serial_read(0x4016, 0) & 1, 1);
     }
 
     #[test]
