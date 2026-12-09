@@ -295,6 +295,16 @@ impl PyMachine {
         self.inner.bus.apu.audio_dropped()
     }
 
+    fn set_pad_connected(&mut self, pad: usize, connected: bool) -> PyResult<()> {
+        if self.inner.set_pad_connected(pad, connected) {
+            Ok(())
+        } else {
+            Err(PyValueError::new_err(format!(
+                "serial pad must be 0 or 1; got {pad}"
+            )))
+        }
+    }
+
     fn set_buttons(&mut self, pad: usize, bits: u16) -> PyResult<()> {
         if self.inner.set_buttons(pad, bits) {
             Ok(())

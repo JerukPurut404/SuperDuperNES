@@ -300,6 +300,12 @@ impl SysRegs {
         self.serial.peek(port, open_bus, self.buttons)
     }
 
+    /// Marks serial pad `pad` (0 = the $4016 port, 1 = the $4017 port) as plugged
+    /// in or empty. Returns false when `pad` is out of range.
+    pub fn set_pad_connected(&mut self, pad: usize, connected: bool) -> bool {
+        self.serial.set_connected(pad, connected)
+    }
+
     pub fn save(&self, w: &mut StateWriter) {
         w.put_u8(self.nmitimen);
         w.put_u16(self.htime);
@@ -719,6 +725,7 @@ mod serial_wiring_tests {
     fn port_4017_reads_pad_two() {
         let mut regs = SysRegs::default();
         regs.set_buttons(1, 0x4000);
+        assert!(regs.set_pad_connected(1, true));
         regs.serial_strobe(1);
         regs.serial_strobe(0);
         assert_eq!(regs.serial_read(0x4017, 0) & 1, 0);

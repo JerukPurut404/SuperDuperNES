@@ -1342,3 +1342,44 @@ Counts at this commit: 556 Rust, 125 pytest.
 - Pending: an empty pad 2 should return 0 data bits, as snes9x does
   (L3135-3138). The core still returns the pad 2 word, which is 0 only
   when the frontend sends nothing for pad 2.
+
+## Empty pad 2 reads zero data bits (snes9x model)
+
+Spec correction, backed by snes9x (relayed, not copied):
+- controls.cpp L2925: the initial bits for port 2 are (OpenBus & ~3) | 0x1C.
+- controls.cpp L3061-3063: the read path's default branch (an empty slot)
+  advances read_idx, then returns the bits unchanged, so bit 0 is clear.
+- controls.cpp L3102-3103: a connected standard pad gets read_idx = 16 at
+  auto-read.
+- controls.cpp L3135-3138: an empty slot at auto-read writes 0 to $4218 and
+  $421C and does not touch read_idx.
+
+Changes:
+- SerialPads gets connected: [bool; 2], default [true, false]. Pad 1 is
+  connected and pad 2 is empty.
+- An empty pad returns data bit 0 clear on every read. Its count still
+  advances, as in the default branch above.
+- auto_read sets a pad's count to 16 only when that pad is connected. Before
+  this change, pad 2 was always left at 0 reads.
+- set_connected(pad, bool) on SerialPads, SysRegs and Machine.
+  PyMachine.set_pad_connected(pad, connected) takes 0 or 1 and raises
+  ValueError otherwise.
+- Connection flags are saved in the state chunk.
+- STATE_VERSION 23 -> 24. Version 23 saves are rejected.
+- Tests changed because pad 2 is now empty by default: port_4017_reads_pad_two
+  connects pad 2 first; auto_read_sets_pad_one_to_sixteen_reads became
+  auto_read_sets_pad_one_and_leaves_empty_pad_two_alone; parse_rejects_counts_past_sixteen
+  writes the two new flags.
+
+Pending from the auto-read entry above, now closed: an empty pad 2 returns 0
+data bits.
+
+Known gaps, not changed here:
+- $421A/$421B (auto-read data for pad 2) still show the pad 2 button word
+  when pad 2 is empty. snes9x writes 0 there (L3135-3138). The frontend keeps
+  pad 2 at 0, so nothing is visible today.
+- $4212 bits 0 and 6 are still always 0.
+
+ASSUMPTION: an empty pad keeps advancing its read count. This matters only if
+a pad is plugged in during a run.
+ASSUMPTION: auto-read timing is unchanged from the auto-read entry.

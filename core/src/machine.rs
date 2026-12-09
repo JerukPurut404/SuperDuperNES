@@ -64,6 +64,12 @@ impl Machine {
         true
     }
 
+    /// Marks serial pad `pad` (0 = the $4016 port, 1 = the $4017 port) as plugged
+    /// in or empty. Returns false when `pad` is out of range.
+    pub fn set_pad_connected(&mut self, pad: usize, connected: bool) -> bool {
+        self.bus.sysregs.set_pad_connected(pad, connected)
+    }
+
     /// Runs CPU instructions until the master clock reaches `target`. Returns
     /// the number of clocks run. The last instruction can finish past `target`,
     /// so the clock may overshoot by up to one instruction. Callers should pass
