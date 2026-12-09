@@ -57,11 +57,22 @@ KEY_SCANCODES = {
     "SELECT": sdl2.SDL_SCANCODE_RSHIFT,
 }
 
+# Extra keys for a button. Keypad Enter sends START, as Return does.
+KEY_ALIASES = {
+    "START": (sdl2.SDL_SCANCODE_KP_ENTER,),
+}
+
+
+def _key_held(keys, name: str) -> bool:
+    """True if the main key or any alias for this button is held."""
+    codes = (KEY_SCANCODES[name], *KEY_ALIASES.get(name, ()))
+    return any(keys[code] != 0 for code in codes)
+
 
 def _keyboard_pad() -> int:
     """Pad bits for the keys held now. SDL refreshes this state as the event queue is polled."""
     keys = sdl2.SDL_GetKeyboardState(None)
-    return pad_bits(lambda name: keys[KEY_SCANCODES[name]] != 0)
+    return pad_bits(lambda name: _key_held(keys, name))
 
 
 def _quit_requested() -> bool:
