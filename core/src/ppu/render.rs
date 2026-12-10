@@ -1299,6 +1299,30 @@ mod mode7_render_tests {
         assert_eq!(sprite_over_plane(0x20), 0x03E0);
         assert_eq!(sprite_over_plane(0x00), 0x001F);
     }
+
+    fn origin_pixel_with_window(wh0: u8, wh1: u8, tmw: u8) -> u16 {
+        let mut p = plane_scene();
+        set_colour(&mut p, 5, 0x001F);
+        p.vram.bytes_mut()[17] = 5; // plane pixel at (0, 0), index 5, as in sprite_over_plane
+        p.write(INIDISP, 0x0F);
+        p.write(colour::W12SEL, 0x02); // BG1 window 1 inside
+        p.write(colour::WH0, wh0);
+        p.write(colour::WH1, wh1);
+        p.write(colour::TMW, tmw);
+        p.render_line(0);
+        pixel(&p, 0, 0)
+    }
+
+    #[test]
+    fn tmw_clips_the_mode7_plane_inside_window_one_only() {
+        // No mask: the plane shows at (0, 0).
+        assert_eq!(origin_pixel_with_window(0, 3, 0x00), 0x001F);
+        // Window 1 covers x 0..=3 and TMW bit 0 is set: the plane is removed
+        // and the backdrop (CGRAM 0, 0x7C00) shows.
+        assert_eq!(origin_pixel_with_window(0, 3, 0x01), 0x7C00);
+        // Window 1 covers x 4..=10, so x 0 is outside it: the plane still shows.
+        assert_eq!(origin_pixel_with_window(4, 10, 0x01), 0x001F);
+    }
 }
 
 #[cfg(test)]

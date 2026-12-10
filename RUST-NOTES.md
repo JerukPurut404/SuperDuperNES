@@ -1419,17 +1419,20 @@ ASSUMPTION:
 - WBGLOG and WOBJLOG logic-field positions for every layer.
 - Window 2 for all layers is not exercised by any probe frame.
 
-Tests (Rust 568 = 562 + 6; pytest 128 = 127 + 1):
+Tests (Rust 569 = 562 + 7; pytest 128 = 127 + 1):
 - `colour.rs`: `layer_clip_follows_each_layers_selector`,
   `outside_selector_clips_where_the_window_is_not`,
   `each_layer_uses_its_own_wbglog_field`.
 - `render.rs` (`window_mask_render_tests`): `object_shows_on_the_main_screen_inside_window_one_when_tmw_is_clear`,
   `object_is_hidden_on_the_main_screen_inside_window_one_when_tmw_is_set`,
   `object_is_removed_from_the_subscreen_inside_window_one_when_tsw_is_set`.
+- `render.rs` (`mode7_render_tests`): `tmw_clips_the_mode7_plane_inside_window_one_only`.
 - `tests/test_ppu_registers.py`: `test_window_mask_registers_are_reported`.
 
 Not verified:
-- The mode 7 plane is drawn as BG1 and may take the BG1 mask. No test yet.
+- The mode 7 plane takes the BG1 mask: it sits in layer 0's slot (`mode7_override`),
+  so TMW bit 0 and the BG1 window selector clip it. One unit test; no game frame yet.
+  Whether snes9x clips the plane through its BG1 table is not yet relayed (ASSUMPTION).
 - Force-black from the colour window is unchanged by this commit.
 - Window timing within a line is not modelled; the line probe shows per-line
   values only.

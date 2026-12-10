@@ -25,7 +25,7 @@ This is a rough feature-weighted estimate, not a game-compatibility score.
 
 Current snapshot:
 
-- **568 Rust tests passing** (`cargo test -p sdnes-core`).
+- **569 Rust tests passing** (`cargo test -p sdnes-core`).
 - **128 pytest tests passing** on the current tree.
 - The repository builds and tests without any ROM present.
 - **Super Bomberman 2 (USA)** is playable. Buttons and gameplay were confirmed in the desktop window.
@@ -137,7 +137,8 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
 - [ ] BG3 and OBJ selector bit positions, and the WBGLOG/WOBJLOG logic fields,
   are ASSUMPTION. BG1 and BG2 selector bits match the snes9x `$2123` relay; the
   probe frame exercises window 1 only.
-- [ ] Mode 7: no BG2 EXTBG, mosaic, or window masks on the plane.
+- [ ] Mode 7: no BG2 EXTBG or mosaic. The plane takes the BG1 window mask
+  (unit test only; no game frame checked yet).
 - [ ] PPU modes 0 and 2–6, mosaic, hi-res, interlace and offset-per-tile.
 - [ ] Sprite OAM priority rotation (`$2103` bit 7) deferred.
 - [ ] CGWSEL colour-math regions: regions confirmed by a second source;
