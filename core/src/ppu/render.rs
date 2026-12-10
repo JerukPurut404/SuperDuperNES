@@ -5,9 +5,9 @@
 //! (mode 1), INIDISP brightness, forced blank, the TM and TS layer enables,
 //! direct colour (CGWSEL bit 0), and colour math (see `colour.rs`) on the
 //! backdrop, BG and sprite layers, limited to the math window. Sprites are
-//! drawn in the modes above. Modes 2, 5 and 6 draw the backdrop, unblended,
-//! until later milestones add them. Mosaic, offset-per-tile and hi-res are
-//! not modelled.
+//! drawn in the modes above. Modes 2 and 4 use offset-per-tile (see
+//! `offset.rs`). Modes 5 and 6 draw the backdrop, unblended, until 8d. Mosaic
+//! and hi-res are not modelled.
 //!
 //! A line is drawn when its scanline-start event fires, from register and VRAM
 //! state at that moment, so writes made partway through a line show on the next
@@ -160,19 +160,45 @@ struct Layer {
     cgram_base: u8,
     /// 8bpp layer drawn as direct colour (CGWSEL bit 0).
     direct: bool,
+    /// Offset-per-tile source (modes 2 and 4): BG3 supplies the scroll.
+    offset: Option<offset::Table>,
 }
 
 impl Layer {
-    /// Colour index (palette already applied) and tile priority, or None when
-    /// the pixel is transparent.
+    /// Pixel at screen column `x` with the layer's own scroll.
     fn sample(&self, vram: &[u8], x: usize, y: usize) -> Option<(Colour, bool)> {
+        self.sample_with(vram, x, y, self.hscroll, self.vscroll)
+    }
+
+    /// Pixel with offset-per-tile applied. On an offset layer, the scroll for
+    /// this column comes from the BG3 table (offset.rs).
+    fn sample_offset(&self, vram: &[u8], x: usize, y: usize) -> Option<(Colour, bool)> {
+        match &self.offset {
+            None => self.sample(vram, x, y),
+            Some(table) => {
+                let (h, v) = table.scroll_for(vram, x, y, self.hscroll, self.vscroll);
+                self.sample_with(vram, x, y, h, v)
+            }
+        }
+    }
+
+    /// Colour index (palette already applied) and tile priority, or None when
+    /// the pixel is transparent. `hscroll` and `vscroll` are this pixel's scroll.
+    fn sample_with(
+        &self,
+        vram: &[u8],
+        x: usize,
+        y: usize,
+        hscroll: u16,
+        vscroll: u16,
+    ) -> Option<(Colour, bool)> {
         let tile_size = if self.big_tiles { 16 } else { 8 };
         // Bit 0 of the size makes the map 64 tiles wide; bit 1 makes it 64
         // tall. ASSUMPTION.
         let maps_x = if (self.screen & 0x01) != 0 { 2 } else { 1 };
         let maps_y = if (self.screen & 0x02) != 0 { 2 } else { 1 };
-        let px = (x + usize::from(self.hscroll)) % (maps_x * 32 * tile_size);
-        let py = (y + BG_LINE_OFFSET + usize::from(self.vscroll)) % (maps_y * 32 * tile_size);
+        let px = (x + usize::from(hscroll)) % (maps_x * 32 * tile_size);
+        let py = (y + BG_LINE_OFFSET + usize::from(vscroll)) % (maps_y * 32 * tile_size);
 
         let tile_x = px / tile_size;
         let tile_y = py / tile_size;
@@ -495,7 +521,7 @@ impl Ppu {
         let order: &[Step] = match mode {
             7 => &ORDER_MODE7,
             0 => &ORDER_MODE0,
-            3 | 4 => &ORDER_MODE34,
+            2..=4 => &ORDER_MODE34,
             // BG3 in front is mode 1 only: snes9x sets BG3Priority for $2105 & 0x0F == 0x09.
             1 if (bgmode & BGMODE_BG3_TOP) != 0 => &ORDER_BG3_TOP,
             _ => &ORDER_NORMAL,
@@ -518,7 +544,7 @@ impl Ppu {
             fb.fill(0);
             return;
         }
-        if !matches!(mode, 0 | 1 | 3 | 4 | 7) {
+        if !matches!(mode, 0 | 1 | 2 | 3 | 4 | 7) {
             fill_row(fb, scaled(backdrop, brightness));
             return;
         }
@@ -527,7 +553,7 @@ impl Ppu {
 
         let sub_layers = colour::subscreen_layers_on(cgwsel);
         for (x, &obj_pixel) in obj.iter().enumerate() {
-            let raw = layers.map(|layer| layer.and_then(|l| l.sample(vram, x, line)));
+            let raw = layers.map(|layer| layer.and_then(|l| l.sample_offset(vram, x, line)));
             let raw = mode7_override(raw, plane.as_ref(), x, direct);
             let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
             // Window masks: a layer clipped at this pixel is removed from the
@@ -611,6 +637,22 @@ impl Ppu {
             vscroll: scroll[2 * n + 1],
             cgram_base,
             direct: bpp == 8 && direct,
+            offset: None,
+        };
+        // Offset-per-tile (snes9x DO_BG offset flag): modes 2 and 4 set it for
+        // BG1 and BG2, reading BG3 as the table. The vertical row is 8 lines
+        // lower in mode 2 (voffoff), and the same row in mode 4.
+        let opt = |n: usize, bpp: u8, row_delta: usize| {
+            let mut l = layer(n, bpp, 0);
+            l.offset = Some(offset::Table {
+                screen: screens[2],
+                hscroll: scroll[4],
+                vscroll: scroll[5],
+                enable: 0x2000 << n,
+                row_delta,
+                vertical_in_entry: row_delta == 0,
+            });
+            l
         };
         match mode {
             0 => [
@@ -625,8 +667,9 @@ impl Ppu {
                 Some(layer(2, 2, 0)),
                 None,
             ],
+            2 => [Some(opt(0, 4, 8)), Some(opt(1, 4, 8)), None, None],
             3 => [Some(layer(0, 8, 0)), Some(layer(1, 4, 0)), None, None],
-            4 => [Some(layer(0, 8, 0)), Some(layer(1, 2, 0)), None, None],
+            4 => [Some(opt(0, 8, 0)), Some(opt(1, 2, 0)), None, None],
             _ => [None; 4],
         }
     }
@@ -1309,6 +1352,7 @@ mod bg_line_offset_tests {
             vscroll,
             cgram_base: 0,
             direct: false,
+            offset: None,
         }
     }
 

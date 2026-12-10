@@ -9,6 +9,7 @@
 pub mod colour;
 pub mod memory;
 pub mod mode7;
+pub mod offset;
 pub mod render;
 pub mod sprites;
 
