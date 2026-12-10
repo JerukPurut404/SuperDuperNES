@@ -61,8 +61,9 @@ pub fn direct_colour_on(cgwsel: u8) -> bool {
 /// Direct colour word for a pixel index and the tilemap palette bits, before
 /// brightness scaling. Channels as relayed from S9xBuildDirectColourMaps:
 /// red from index bits 2-0 and palette bit 0, green from index bits 5-3 and
-/// palette bit 1, blue from index bits 7-6 and palette bit 2. ASSUMPTION:
-/// BUILD_PIXEL puts red in bits 4-0, green in 9-5 and blue in 14-10.
+/// palette bit 1, blue from index bits 7-6 and palette bit 2. The output uses the CGRAM layout: red bits 4-0, green 9-5,
+/// blue 14-10, as S9xFixColourBrightness reads CGDATA. snes9x's BUILD_PIXEL
+/// packs its own framebuffer format and does not change this mapping.
 pub fn direct_colour(index: u8, palette: u8) -> u16 {
     let c = u16::from(index);
     let p = u16::from(palette & 0x07);

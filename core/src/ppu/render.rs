@@ -216,7 +216,7 @@ impl Layer {
             ));
         }
         if self.bpp == 8 {
-            // 8bpp tiles ignore the tilemap palette bits. ASSUMPTION.
+            // 8bpp tiles ignore the tilemap palette bits (tile.cpp case 8).
             return Some((Colour::Index(self.cgram_base + index), priority));
         }
         Some((
@@ -276,7 +276,7 @@ fn sample_4bpp(vram: &[u8], base: usize, tile: usize, fx: usize, fy: usize) -> u
 }
 
 /// 8bpp tile: 64 bytes. Planes 0-1 in the first 16 bytes, planes 2-3 at +16,
-/// planes 4-5 at +32 and planes 6-7 at +48. ASSUMPTION: layout from memory.
+/// planes 4-5 at +32 and planes 6-7 at +48. Confirmed by snes9x ConvertTile8 (tile.cpp L82-95).
 fn sample_8bpp(vram: &[u8], base: usize, tile: usize, fx: usize, fy: usize) -> u8 {
     let row = base + tile * 64 + fy * 2;
     plane_pair(vram_word(vram, row), fx)
@@ -302,11 +302,13 @@ fn cgram_word(cgram: &Cgram, index: u8) -> u16 {
     u16::from(cgram.byte(index, false)) | (u16::from(cgram.byte(index, true)) << 8)
 }
 
-/// Scales a BGR555 colour by brightness (0-15). ASSUMPTION: linear; hardware
-/// may round each channel differently.
+/// Scales a BGR555 colour by brightness (0-15). Each channel is rounded to
+/// nearest: round(v * level / 15), computed as (v * level + 7) / 15. This
+/// matches snes9x mul_brightness rows 1 and 8 (globals.cpp L90-91, L104-105);
+/// the other rows are not relayed.
 fn scaled(colour: u16, brightness: u8) -> u16 {
     let level = u16::from(brightness);
-    let channel = |shift: u16| ((colour >> shift) & 0x1F) * level / 15;
+    let channel = |shift: u16| (((colour >> shift) & 0x1F) * level + 7) / 15;
     channel(0) | (channel(5) << 5) | (channel(10) << 10)
 }
 
