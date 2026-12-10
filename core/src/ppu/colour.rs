@@ -139,6 +139,12 @@ pub fn clipped_layers(x: usize, regs: &WindowRegs) -> u8 {
             regs.wbglog >> 2,
         ),
         (BG3_BIT, regs.w34sel, regs.w34sel >> 2, regs.wbglog >> 4),
+        (
+            BG4_BIT,
+            regs.w34sel >> 4,
+            regs.w34sel >> 6,
+            regs.wbglog >> 6,
+        ),
         (OBJ_BIT, regs.wobjsel, regs.wobjsel >> 2, regs.wobjlog),
     ];
     let mut bits = 0;
@@ -149,6 +155,9 @@ pub fn clipped_layers(x: usize, regs: &WindowRegs) -> u8 {
     }
     bits
 }
+
+/// BG4 layer bit for the clip mask, as in TM and TS bit 3.
+const BG4_BIT: u8 = 0x08;
 
 /// CGWSEL bits 5-4: whether math may apply at this pixel.
 pub fn math_allowed(cgwsel: u8, in_window: bool) -> bool {
@@ -369,5 +378,30 @@ mod tests {
         assert!(!math_enabled_for(0x21, Some(1)));
         assert!(math_enabled_for(0x20, None));
         assert!(!math_enabled_for(0x01, None));
+    }
+}
+
+#[cfg(test)]
+mod bg4_window_tests {
+    use super::*;
+
+    fn regs(w34sel: u8) -> WindowRegs {
+        WindowRegs {
+            wh: [10, 20, 0, 0],
+            w12sel: 0,
+            w34sel,
+            wobjsel: 0,
+            wbglog: 0,
+            wobjlog: 0,
+        }
+    }
+
+    #[test]
+    fn bg4_selector_is_bits_5_to_4_and_bg3_stays_on_bits_1_to_0() {
+        // 0x20: BG4 window 1 enabled, not inverted, so inside 10..=20 only.
+        assert_eq!(clipped_layers(15, &regs(0x20)), BG4_BIT);
+        assert_eq!(clipped_layers(5, &regs(0x20)), 0);
+        // 0x02: BG3 window 1 enabled, not inverted; BG4 is not clipped.
+        assert_eq!(clipped_layers(15, &regs(0x02)), BG3_BIT);
     }
 }

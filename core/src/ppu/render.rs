@@ -23,6 +23,7 @@ const BGMODE: u16 = 0x2105;
 const BG1SC: u16 = 0x2107;
 const BG2SC: u16 = 0x2108;
 const BG3SC: u16 = 0x2109;
+const BG4SC: u16 = 0x210A;
 const BG12NBA: u16 = 0x210B;
 const BG34NBA: u16 = 0x210C;
 const OBSEL: u16 = 0x2101;
@@ -42,6 +43,7 @@ const BGMODE_BG3_TOP: u8 = 0x08;
 const BGMODE_BG1_BIG: u8 = 0x10;
 const BGMODE_BG2_BIG: u8 = 0x20;
 const BGMODE_BG3_BIG: u8 = 0x40;
+const BGMODE_BG4_BIG: u8 = 0x80;
 
 /// Tilemap entry: bits 9-0 tile, 12-10 palette, 13 priority, 14 horizontal
 /// flip, 15 vertical flip. ASSUMPTION.
@@ -90,6 +92,25 @@ const ORDER_BG3_TOP: [Step; 10] = [
     Step::Bg(2, false),
 ];
 
+/// Mode 0 front to back. The four 2bpp BGs sit at depths D+15/11 (BG1),
+/// D+14/10 (BG2), D+7/3 (BG3) and D+6/2 (BG4), with D = 32 (gfx.cpp DO_BG).
+/// OBJ at D+4+4p. ASSUMPTION: the mapping from these depths to Step is derived,
+/// not confirmed by a second source.
+const ORDER_MODE0: [Step; 12] = [
+    Step::Obj(3),
+    Step::Bg(0, true),
+    Step::Bg(1, true),
+    Step::Obj(2),
+    Step::Bg(0, false),
+    Step::Bg(1, false),
+    Step::Obj(1),
+    Step::Bg(2, true),
+    Step::Bg(3, true),
+    Step::Obj(0),
+    Step::Bg(2, false),
+    Step::Bg(3, false),
+];
+
 /// Mode 7 front to back. The plane is depth D+7 (tileimpl.h L513-522,
 /// gfx.cpp L413-418); sprites are D+4+4p (gfx.cpp L785). With D = 32 the
 /// plane sits between OBJ 1 (40) and OBJ 0 (36).
@@ -120,6 +141,8 @@ struct Layer {
     big_tiles: bool,
     hscroll: u16,
     vscroll: u16,
+    /// First CGRAM index of this layer's colour block (mode 0 gives each BG one).
+    cgram_base: u8,
 }
 
 impl Layer {
@@ -167,7 +190,10 @@ impl Layer {
             return None;
         }
         let palette = ((entry >> 10) & 0x07) as u8;
-        Some(((palette << self.bpp) | index, (entry & ENTRY_PRIORITY) != 0))
+        Some((
+            self.cgram_base + ((palette << self.bpp) | index),
+            (entry & ENTRY_PRIORITY) != 0,
+        ))
     }
 }
 
@@ -233,13 +259,13 @@ fn scaled(colour: u16, brightness: u8) -> u16 {
 /// Mode 7: the plane is the only BG layer, so its pixel stands in for layer 0
 /// at priority clear, and layers 1 and 2 are removed.
 fn mode7_override(
-    raw: [Option<(u8, bool)>; 3],
+    raw: [Option<(u8, bool)>; 4],
     plane: Option<&[Option<u8>; FB_WIDTH]>,
     x: usize,
-) -> [Option<(u8, bool)>; 3] {
+) -> [Option<(u8, bool)>; 4] {
     match plane {
         None => raw,
-        Some(row) => [row[x].map(|index| (index, false)), None, None],
+        Some(row) => [row[x].map(|index| (index, false)), None, None, None],
     }
 }
 
@@ -259,7 +285,7 @@ fn fill_row(fb: &mut [u8], word: u16) {
 /// (source, CGRAM index). `order` runs front to back. `obj` is the winning
 /// sprite pixel of this column, if any.
 fn front_pixel(
-    raw: &[Option<(u8, bool)>; 3],
+    raw: &[Option<(u8, bool)>; 4],
     obj: Option<ObjPixel>,
     order: &[Step],
     mask: u8,
@@ -385,19 +411,20 @@ impl Ppu {
         let tsw = self.reg(colour::TSW);
         let fixed = self.fixed_colour;
         let backdrop = cgram_word(&self.cgram, 0);
-        let layers = self.mode1_layers();
+        let mode = bgmode & 0x07;
+        let layers = self.bg_layers(mode);
         // Mode 7: this line's plane pixels, from the mode 7 registers.
         let plane = if (bgmode & 0x07) == 7 {
             Some(self.m7.row(self.vram.as_slice(), self.reg(M7SEL), line))
         } else {
             None
         };
-        let order: &[Step] = if (bgmode & 0x07) == 7 {
-            &ORDER_MODE7
-        } else if (bgmode & BGMODE_BG3_TOP) != 0 {
-            &ORDER_BG3_TOP
-        } else {
-            &ORDER_NORMAL
+        let order: &[Step] = match mode {
+            7 => &ORDER_MODE7,
+            0 => &ORDER_MODE0,
+            // BG3 in front is mode 1 only: snes9x sets BG3Priority for $2105 & 0x0F == 0x09.
+            1 if (bgmode & BGMODE_BG3_TOP) != 0 => &ORDER_BG3_TOP,
+            _ => &ORDER_NORMAL,
         };
 
         // All reads of `self` happen above. The fields borrowed below are
@@ -417,7 +444,7 @@ impl Ppu {
             fb.fill(0);
             return;
         }
-        if (bgmode & 0x07) != 1 && (bgmode & 0x07) != 7 {
+        if !matches!(mode, 0 | 1 | 7) {
             fill_row(fb, scaled(backdrop, brightness));
             return;
         }
@@ -426,11 +453,7 @@ impl Ppu {
 
         let sub_layers = colour::subscreen_layers_on(cgwsel);
         for (x, &obj_pixel) in obj.iter().enumerate() {
-            let raw = [
-                layers[0].sample(vram, x, line),
-                layers[1].sample(vram, x, line),
-                layers[2].sample(vram, x, line),
-            ];
+            let raw = layers.map(|layer| layer.and_then(|l| l.sample(vram, x, line)));
             let raw = mode7_override(raw, plane.as_ref(), x);
             let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
             // Window masks: a layer clipped at this pixel is removed from the
@@ -476,37 +499,57 @@ impl Ppu {
         }
     }
 
-    /// Mode 1: BG1 and BG2 are 4bpp, BG3 is 2bpp.
-    fn mode1_layers(&self) -> [Layer; 3] {
+    /// Background layers for `mode`, BG1 to BG4. Mode 0: four 2bpp layers, each
+    /// with its own 32-colour CGRAM block (snes9x DO_BG palettes 0, 32, 64, 96).
+    /// Mode 1: BG1 and BG2 4bpp, BG3 2bpp. Other modes draw no layers here; mode 7
+    /// supplies its own plane.
+    fn bg_layers(&self, mode: u8) -> [Option<Layer>; 4] {
         let bgmode = self.reg(BGMODE);
         let nba12 = self.reg(BG12NBA);
         let nba34 = self.reg(BG34NBA);
-        [
-            Layer {
-                bpp: 4,
-                screen: self.reg(BG1SC),
-                char_base: nibble_base(nba12 & 0x0F),
-                big_tiles: (bgmode & BGMODE_BG1_BIG) != 0,
-                hscroll: self.scroll_values()[0],
-                vscroll: self.scroll_values()[1],
-            },
-            Layer {
-                bpp: 4,
-                screen: self.reg(BG2SC),
-                char_base: nibble_base(nba12 >> 4),
-                big_tiles: (bgmode & BGMODE_BG2_BIG) != 0,
-                hscroll: self.scroll_values()[2],
-                vscroll: self.scroll_values()[3],
-            },
-            Layer {
-                bpp: 2,
-                screen: self.reg(BG3SC),
-                char_base: nibble_base(nba34 & 0x0F),
-                big_tiles: (bgmode & BGMODE_BG3_BIG) != 0,
-                hscroll: self.scroll_values()[4],
-                vscroll: self.scroll_values()[5],
-            },
-        ]
+        let scroll = self.scroll_values();
+        let screens = [
+            self.reg(BG1SC),
+            self.reg(BG2SC),
+            self.reg(BG3SC),
+            self.reg(BG4SC),
+        ];
+        let chars = [
+            nibble_base(nba12 & 0x0F),
+            nibble_base(nba12 >> 4),
+            nibble_base(nba34 & 0x0F),
+            nibble_base(nba34 >> 4),
+        ];
+        let big = [
+            BGMODE_BG1_BIG,
+            BGMODE_BG2_BIG,
+            BGMODE_BG3_BIG,
+            BGMODE_BG4_BIG,
+        ];
+        let layer = |n: usize, bpp: u8, cgram_base: u8| Layer {
+            bpp,
+            screen: screens[n],
+            char_base: chars[n],
+            big_tiles: (bgmode & big[n]) != 0,
+            hscroll: scroll[2 * n],
+            vscroll: scroll[2 * n + 1],
+            cgram_base,
+        };
+        match mode {
+            0 => [
+                Some(layer(0, 2, 0)),
+                Some(layer(1, 2, 32)),
+                Some(layer(2, 2, 64)),
+                Some(layer(3, 2, 96)),
+            ],
+            1 => [
+                Some(layer(0, 4, 0)),
+                Some(layer(1, 4, 0)),
+                Some(layer(2, 2, 0)),
+                None,
+            ],
+            _ => [None; 4],
+        }
     }
 }
 
@@ -1185,6 +1228,7 @@ mod bg_line_offset_tests {
             big_tiles: false,
             hscroll: 0,
             vscroll,
+            cgram_base: 0,
         }
     }
 
@@ -1397,5 +1441,96 @@ mod window_mask_render_tests {
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x0000);
         assert_eq!(pixel(&p, 4, 0), 0x03E0);
+    }
+}
+
+#[cfg(test)]
+mod mode0_render_tests {
+    use super::*;
+
+    fn set_colour(p: &mut Ppu, index: u8, colour: u16) {
+        p.write(CGADD, index);
+        p.write(CGDATA, colour as u8);
+        p.write(CGDATA, (colour >> 8) as u8);
+    }
+
+    fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
+        let i = (y * FB_WIDTH + x) * 2;
+        u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
+    }
+
+    /// Writes one tilemap entry as a little-endian VRAM word.
+    fn put_entry(p: &mut Ppu, addr: usize, entry: u16) {
+        let [low, high] = entry.to_le_bytes();
+        p.vram.bytes_mut()[addr] = low;
+        p.vram.bytes_mut()[addr + 1] = high;
+    }
+
+    /// Mode 0 at full brightness, backdrop black. Tile 1 is a solid 2bpp tile
+    /// of colour index 1 at VRAM 0x10. Every BG uses character base 0.
+    fn scene() -> Ppu {
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x0F);
+        p.write(BGMODE, 0x00);
+        p.write(BG12NBA, 0x00);
+        p.write(BG34NBA, 0x00);
+        set_colour(&mut p, 0, 0x0000);
+        for fy in 0..8 {
+            p.vram.bytes_mut()[0x10 + fy * 2] = 0xFF; // plane 0 set, plane 1 clear
+        }
+        p
+    }
+
+    #[test]
+    fn mode0_bg2_colour_comes_from_cgram_block_32() {
+        let mut p = scene();
+        set_colour(&mut p, 1, 0x001F); // BG1's block; must not be used
+        set_colour(&mut p, 33, 0x7C00); // BG2 block 32 + index 1
+        p.write(BG2SC, 0x04); // BG2 map at 0x0800
+        put_entry(&mut p, 0x0800, 0x0001);
+        p.write(MAIN_SCREEN_ENABLE, 0x02);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x7C00);
+    }
+
+    /// Returns the pixel at (0, 0) with BG3 and BG4 each drawn from one entry.
+    fn bg34_pixel(bg3_entry: u16, bg4_entry: u16) -> u16 {
+        let mut p = scene();
+        set_colour(&mut p, 65, 0x001F); // BG3 block 64 + index 1
+        set_colour(&mut p, 97, 0x03E0); // BG4 block 96 + index 1
+        p.write(BG3SC, 0x08); // BG3 map at 0x1000
+        p.write(BG4SC, 0x0C); // BG4 map at 0x1800
+        put_entry(&mut p, 0x1000, bg3_entry);
+        put_entry(&mut p, 0x1800, bg4_entry);
+        p.write(MAIN_SCREEN_ENABLE, 0x0C);
+        p.render_line(0);
+        pixel(&p, 0, 0)
+    }
+
+    #[test]
+    fn bg4_high_priority_beats_bg3_low_but_not_bg3_high() {
+        assert_eq!(bg34_pixel(0x0001, 0x2001), 0x03E0); // BG4 high (38) over BG3 low (35)
+        assert_eq!(bg34_pixel(0x2001, 0x2001), 0x001F); // BG3 high (39) over BG4 high (38)
+    }
+
+    /// Returns the pixel at (0, 0) with BG1 and BG3 both high priority.
+    fn bg1_bg3_pixel(bgmode: u8) -> u16 {
+        let mut p = scene();
+        set_colour(&mut p, 1, 0x001F); // BG1 block 0 + index 1
+        set_colour(&mut p, 65, 0x03E0); // BG3 block 64 + index 1
+        p.write(BGMODE, bgmode);
+        p.write(BG1SC, 0x00); // BG1 map at 0
+        p.write(BG3SC, 0x08); // BG3 map at 0x1000
+        put_entry(&mut p, 0x0000, 0x2001);
+        put_entry(&mut p, 0x1000, 0x2001);
+        p.write(MAIN_SCREEN_ENABLE, 0x05);
+        p.render_line(0);
+        pixel(&p, 0, 0)
+    }
+
+    #[test]
+    fn bgmode_bit_3_does_not_move_bg3_in_mode_0() {
+        assert_eq!(bg1_bg3_pixel(0x08), 0x001F);
+        assert_eq!(bg1_bg3_pixel(0x00), 0x001F);
     }
 }
