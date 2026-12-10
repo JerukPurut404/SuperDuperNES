@@ -1732,3 +1732,24 @@ mod mode34_render_tests {
         assert_eq!(pixel(&p, 0, 0), 0x7C00);
     }
 }
+
+#[cfg(test)]
+mod brightness_rounding_tests {
+    use super::scaled;
+
+    #[test]
+    fn scaled_rounds_each_channel_to_nearest() {
+        // snes9x mul_brightness row 8, index 31: 0x11 (248 / 15 = 16.5, rounds up).
+        assert_eq!(scaled(0x001F, 8), 17);
+        // Row 8, index 1: 0x01 (8 / 15 = 0.53, rounds to 1).
+        assert_eq!(scaled(0x0001, 8), 1);
+        // Row 1, index 8: 0x01; index 7: 0x00.
+        assert_eq!(scaled(0x0008, 1), 1);
+        assert_eq!(scaled(0x0007, 1), 0);
+        // Identity at full brightness.
+        assert_eq!(scaled(0x7FFF, 15), 0x7FFF);
+        // Green and blue channels use the same rounding.
+        assert_eq!(scaled(0x0020, 8), 0x0020);
+        assert_eq!(scaled(0x0400, 8), 0x0400);
+    }
+}
