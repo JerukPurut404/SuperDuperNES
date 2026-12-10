@@ -1,8 +1,14 @@
-//! Colour math and the math window (milestone 7f).
+//! Colour math and window masks (milestones 7f and 7h).
 //!
 //! Pure functions over BGR555 words and register bytes. `render.rs` decides
-//! which pixels reach them. Only the math window is modelled. The BG/OBJ
-//! window masks (W12SEL, W34SEL, WOBJSEL bits 3-0, TMW, TSW) are not.
+//! which pixels reach them.
+//!
+//! The math window (CGWSEL bits 5-4 and 7-6, WOBJSEL bits 7-4, WOBJLOG bits
+//! 3-2) is applied by `in_math_window`, `math_allowed` and `force_black`.
+//! The layer masks (W12SEL, W34SEL, WOBJSEL bits 3-0, WBGLOG, WOBJLOG bits
+//! 1-0, TMW, TSW) are applied by `clipped_layers`. A layer whose TMW (main) or
+//! TSW (sub) bit is set is removed from that screen where its window is
+//! active. snes9x applies the same rule (clip.cpp L223-233).
 //!
 //! Window selector bits (WOBJSEL, W12SEL, W34SEL): bit 1 enables the window
 //! and bit 0 inverts it. So 0 and 1 disable it, 2 is inside, 3 is outside.
@@ -17,12 +23,17 @@
 
 pub const CGWSEL: u16 = 0x2130;
 pub const CGADSUB: u16 = 0x2131;
+pub const W12SEL: u16 = 0x2123;
+pub const W34SEL: u16 = 0x2124;
 pub const WOBJSEL: u16 = 0x2125;
 pub const WH0: u16 = 0x2126;
 pub const WH1: u16 = 0x2127;
 pub const WH2: u16 = 0x2128;
 pub const WH3: u16 = 0x2129;
+pub const WBGLOG: u16 = 0x212A;
 pub const WOBJLOG: u16 = 0x212B;
+pub const TMW: u16 = 0x212E;
+pub const TSW: u16 = 0x212F;
 
 /// CGWSEL bit 1: the subscreen shows BG layers. Clear: backdrop only.
 const SUB_LAYERS_ON: u8 = 0x02;
@@ -32,6 +43,12 @@ const BACKDROP_MATH: u8 = 0x20;
 const HALF: u8 = 0x40;
 /// CGADSUB bit 7: subtract instead of add.
 pub const SUBTRACT: u8 = 0x80;
+
+/// Layer bits as TM, TS, TMW and TSW use them.
+const BG1_BIT: u8 = 0x01;
+const BG2_BIT: u8 = 0x02;
+const BG3_BIT: u8 = 0x04;
+const OBJ_BIT: u8 = 0x10;
 
 /// Whether the subscreen shows BG layers (CGWSEL bit 1).
 pub fn subscreen_layers_on(cgwsel: u8) -> bool {
@@ -68,23 +85,69 @@ fn area(x: usize, left: u8, right: u8, mode: u8) -> Option<bool> {
     }
 }
 
-/// Whether x is inside the math window. Window 1 uses WOBJSEL bits 5-4 and
-/// window 2 uses bits 7-6. When both are enabled, WOBJLOG bits 3-2 combine
-/// them (0 OR, 1 AND, 2 XOR, 3 XNOR). When neither is enabled, the window is
-/// empty.
-pub fn in_math_window(x: usize, wh: [u8; 4], wobjsel: u8, wobjlog: u8) -> bool {
-    let first = area(x, wh[0], wh[1], wobjsel >> 4);
-    let second = area(x, wh[2], wh[3], wobjsel >> 6);
-    match (first, second) {
-        (None, None) => false,
-        (Some(a), None) | (None, Some(a)) => a,
-        (Some(a), Some(b)) => match (wobjlog >> 2) & 0x03 {
+/// One window pair: two selectors and a logic (0 OR, 1 AND, 2 XOR, 3 XNOR).
+/// `wh` is WH0-WH3. None when neither window is enabled, so the pair covers
+/// no pixels.
+fn pair_area(x: usize, wh: [u8; 4], w1: u8, w2: u8, logic: u8) -> Option<bool> {
+    match (area(x, wh[0], wh[1], w1), area(x, wh[2], wh[3], w2)) {
+        (None, None) => None,
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (Some(a), Some(b)) => Some(match logic & 0x03 {
             0 => a || b,
             1 => a && b,
             2 => a != b,
             _ => a == b,
-        },
+        }),
     }
+}
+
+/// Whether x is inside the math window. Window 1 uses WOBJSEL bits 5-4 and
+/// window 2 uses bits 7-6. When both are enabled, WOBJLOG bits 3-2 combine
+/// them (0 OR, 1 AND, 2 XOR, 3 XNOR). When neither is enabled, the window
+/// is empty.
+pub fn in_math_window(x: usize, wh: [u8; 4], wobjsel: u8, wobjlog: u8) -> bool {
+    pair_area(x, wh, wobjsel >> 4, wobjsel >> 6, wobjlog >> 2).unwrap_or(false)
+}
+
+/// The window registers that decide layer clipping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowRegs {
+    /// WH0-WH3: window 1 left and right, then window 2 left and right.
+    pub wh: [u8; 4],
+    /// W12SEL ($2123): BG1 in bits 3-0, BG2 in bits 7-4.
+    pub w12sel: u8,
+    /// W34SEL ($2124): BG3 in bits 3-0, BG4 in bits 7-4.
+    pub w34sel: u8,
+    /// WOBJSEL ($2125): sprites in bits 3-0.
+    pub wobjsel: u8,
+    /// WBGLOG ($212A): two-bit logic per BG, BG1 in bits 1-0.
+    pub wbglog: u8,
+    /// WOBJLOG ($212B): sprite logic in bits 1-0.
+    pub wobjlog: u8,
+}
+
+/// The layers a window mask clips at pixel x, as TMW/TSW bits (bit 0 BG1,
+/// bit 1 BG2, bit 2 BG3, bit 4 OBJ). A layer is clipped where its window is
+/// active. A layer with no enabled window is never clipped.
+pub fn clipped_layers(x: usize, regs: &WindowRegs) -> u8 {
+    let layers = [
+        (BG1_BIT, regs.w12sel, regs.w12sel >> 2, regs.wbglog),
+        (
+            BG2_BIT,
+            regs.w12sel >> 4,
+            regs.w12sel >> 6,
+            regs.wbglog >> 2,
+        ),
+        (BG3_BIT, regs.w34sel, regs.w34sel >> 2, regs.wbglog >> 4),
+        (OBJ_BIT, regs.wobjsel, regs.wobjsel >> 2, regs.wobjlog),
+    ];
+    let mut bits = 0;
+    for (bit, w1, w2, logic) in layers {
+        if pair_area(x, regs.wh, w1, w2, logic) == Some(true) {
+            bits |= bit;
+        }
+    }
+    bits
 }
 
 /// CGWSEL bits 5-4: whether math may apply at this pixel.
@@ -211,6 +274,58 @@ mod tests {
         assert!(at_75(0x04));
         assert!(!at_75(0x08));
         assert!(at_75(0x0C));
+    }
+
+    #[test]
+    fn layer_clip_follows_each_layers_selector() {
+        // Window 1 is [48, 208]. $22 in W12SEL and WOBJSEL selects window 1,
+        // inside, for BG1, BG2 and sprites. W34SEL is 0.
+        let regs = WindowRegs {
+            wh: [48, 208, 0, 0],
+            w12sel: 0x22,
+            w34sel: 0x00,
+            wobjsel: 0x22,
+            wbglog: 0x00,
+            wobjlog: 0x00,
+        };
+        assert_eq!(clipped_layers(100, &regs), BG1_BIT | BG2_BIT | OBJ_BIT);
+        assert_eq!(clipped_layers(200, &regs), BG1_BIT | BG2_BIT | OBJ_BIT);
+        assert_eq!(clipped_layers(10, &regs), 0);
+        assert_eq!(clipped_layers(250, &regs), 0);
+    }
+
+    #[test]
+    fn outside_selector_clips_where_the_window_is_not() {
+        // W34SEL $03: BG3 window 1 enabled and inverted, so BG3 is clipped
+        // outside [48, 208] only.
+        let regs = WindowRegs {
+            wh: [48, 208, 0, 0],
+            w12sel: 0x00,
+            w34sel: 0x03,
+            wobjsel: 0x00,
+            wbglog: 0x00,
+            wobjlog: 0x00,
+        };
+        assert_eq!(clipped_layers(10, &regs), BG3_BIT);
+        assert_eq!(clipped_layers(100, &regs), 0);
+    }
+
+    #[test]
+    fn each_layer_uses_its_own_wbglog_field() {
+        // Window 1 [0, 100], window 2 [50, 150]. W12SEL $AA: BG1 and BG2 have
+        // both windows enabled and inside. WBGLOG $04: BG1 OR, BG2 AND.
+        let regs = WindowRegs {
+            wh: [0, 100, 50, 150],
+            w12sel: 0xAA,
+            w34sel: 0x00,
+            wobjsel: 0x00,
+            wbglog: 0x04,
+            wobjlog: 0x00,
+        };
+        assert_eq!(clipped_layers(25, &regs), BG1_BIT);
+        assert_eq!(clipped_layers(75, &regs), BG1_BIT | BG2_BIT);
+        assert_eq!(clipped_layers(125, &regs), BG1_BIT);
+        assert_eq!(clipped_layers(200, &regs), 0);
     }
 
     #[test]

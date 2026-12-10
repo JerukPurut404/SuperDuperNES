@@ -16,3 +16,18 @@ def test_registers_report_what_was_written():
     assert regs["CGADSUB"] == 0x20
     assert regs["COLDATA"] == 0xE8
     assert regs["scroll"] == [0] * 8
+
+
+def test_window_mask_registers_are_reported():
+    m = sdnes.Machine()
+    m.write(0x2123, 0x22)
+    m.write(0x2124, 0x03)
+    m.write(0x212A, 0x04)
+    m.write(0x212E, 0x15)
+    m.write(0x212F, 0x02)
+    regs = m.ppu_registers()
+    assert regs["W12SEL"] == 0x22
+    assert regs["W34SEL"] == 0x03
+    assert regs["WBGLOG"] == 0x04
+    assert regs["TMW"] == 0x15
+    assert regs["TSW"] == 0x02

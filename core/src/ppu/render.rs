@@ -373,6 +373,16 @@ impl Ppu {
         ];
         let wobjsel = self.reg(colour::WOBJSEL);
         let wobjlog = self.reg(colour::WOBJLOG);
+        let windows = colour::WindowRegs {
+            wh: window,
+            w12sel: self.reg(colour::W12SEL),
+            w34sel: self.reg(colour::W34SEL),
+            wobjsel,
+            wbglog: self.reg(colour::WBGLOG),
+            wobjlog,
+        };
+        let tmw = self.reg(colour::TMW);
+        let tsw = self.reg(colour::TSW);
         let fixed = self.fixed_colour;
         let backdrop = cgram_word(&self.cgram, 0);
         let layers = self.mode1_layers();
@@ -423,9 +433,14 @@ impl Ppu {
             ];
             let raw = mode7_override(raw, plane.as_ref(), x);
             let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
-            let main = front_pixel(&raw, obj_pixel, order, main_mask);
+            // Window masks: a layer clipped at this pixel is removed from the
+            // screen that its TMW (main) or TSW (sub) bit selects.
+            let clipped = colour::clipped_layers(x, &windows);
+            let main_allowed = main_mask & !(clipped & tmw);
+            let sub_allowed = sub_mask & !(clipped & tsw);
+            let main = front_pixel(&raw, obj_pixel, order, main_allowed);
             let sub = if sub_layers {
-                front_pixel(&raw, obj_pixel, order, sub_mask)
+                front_pixel(&raw, obj_pixel, order, sub_allowed)
             } else {
                 None
             };
@@ -1283,5 +1298,80 @@ mod mode7_render_tests {
         // Priority 2 (depth 44) is above the plane (39); priority 0 (36) is below.
         assert_eq!(sprite_over_plane(0x20), 0x03E0);
         assert_eq!(sprite_over_plane(0x00), 0x001F);
+    }
+}
+
+#[cfg(test)]
+mod window_mask_render_tests {
+    use super::*;
+
+    fn set_colour(p: &mut Ppu, index: u8, colour: u16) {
+        p.write(CGADD, index);
+        p.write(CGDATA, colour as u8);
+        p.write(CGDATA, (colour >> 8) as u8);
+    }
+
+    fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
+        let i = (y * FB_WIDTH + x) * 2;
+        u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
+    }
+
+    /// Backdrop black, and one 8x8 sprite at (0, 0) with tile 1 solid on row 0.
+    /// Its pixels use CGRAM 129 (palette 0, colour 1), which is green.
+    fn sprite_scene() -> Ppu {
+        let mut p = Ppu::default();
+        set_colour(&mut p, 0, 0x0000);
+        set_colour(&mut p, 129, 0x03E0);
+        p.vram.bytes_mut()[0x20] = 0xFF;
+        p.write(OAMADDH, 0);
+        p.write(OAMADDL, 0);
+        for byte in [0x00, 0x00, 0x01, 0x00] {
+            p.write(OAMDATA, byte);
+        }
+        p.write(BGMODE, 0x01);
+        p.write(INIDISP, 0x0F);
+        p
+    }
+
+    #[test]
+    fn object_shows_on_the_main_screen_inside_window_one_when_tmw_is_clear() {
+        let mut p = sprite_scene();
+        p.write(MAIN_SCREEN_ENABLE, 0x10); // sprites on the main screen
+        p.write(colour::WH0, 0);
+        p.write(colour::WH1, 3); // window 1 covers x 0..=3
+        p.write(colour::WOBJSEL, 0x02); // window 1 inside, for sprites
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x03E0);
+        assert_eq!(pixel(&p, 3, 0), 0x03E0);
+    }
+
+    #[test]
+    fn object_is_hidden_on_the_main_screen_inside_window_one_when_tmw_is_set() {
+        let mut p = sprite_scene();
+        p.write(MAIN_SCREEN_ENABLE, 0x10);
+        p.write(colour::WH0, 0);
+        p.write(colour::WH1, 3);
+        p.write(colour::WOBJSEL, 0x02);
+        p.write(colour::TMW, 0x10); // sprites clipped inside window 1
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x0000);
+        assert_eq!(pixel(&p, 3, 0), 0x0000);
+        assert_eq!(pixel(&p, 4, 0), 0x03E0);
+    }
+
+    #[test]
+    fn object_is_removed_from_the_subscreen_inside_window_one_when_tsw_is_set() {
+        let mut p = sprite_scene();
+        p.write(MAIN_SCREEN_ENABLE, 0x00); // backdrop only on the main screen
+        p.write(SUB_SCREEN_ENABLE, 0x10); // sprites on the subscreen
+        p.write(colour::CGWSEL, 0x02); // subscreen layers on, math always
+        p.write(colour::CGADSUB, 0x20); // add on the backdrop
+        p.write(colour::WH0, 0);
+        p.write(colour::WH1, 3);
+        p.write(colour::WOBJSEL, 0x02);
+        p.write(colour::TSW, 0x10); // sprites clipped on the subscreen inside window 1
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x0000);
+        assert_eq!(pixel(&p, 4, 0), 0x03E0);
     }
 }

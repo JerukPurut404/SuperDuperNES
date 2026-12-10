@@ -18,18 +18,18 @@ This is a rough feature-weighted estimate, not a game-compatibility score.
 | Core foundation | 100% | Workspace, scheduler, deterministic state, save-state container |
 | 65C816 CPU | 90% | Extensive opcode coverage, including MVN/MVP (operand order and cycle counts unverified) |
 | Bus, DMA, HDMA and joypad ports | 95% | LoROM and HiROM with header selection, WRAM, mirrors, general DMA, HDMA, cartridge SRAM, manual controller ports `$4016`/`$4017` (pad 2 empty by default), auto-joypad registers; `$4212` bits 0 and 6 not modelled |
-| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks, TMW/TSW, and modes 0 and 2–6 missing |
+| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks through TMW/TSW (BG3 and window 2 selector bits ASSUMPTION); modes 0 and 2–6 missing |
 | APU | 95% | All 256 SPC700 opcodes, original IPL boot ROM (block upload protocol), S-DSP voices, BRR, envelope and echo |
 | Desktop frontend | 70% | SDL display, SDL audio, frame loop, keyboard-to-joypad mapping (Return and keypad Enter both send Start); saves, rewind and UI pending |
 | Android | 0% | Planned after the desktop frontend is usable |
 
-Current snapshot, as of commit `36e4b45`:
+Current snapshot:
 
-- **562 Rust tests passing** (`cargo test -p sdnes-core`). The last full run was at `293240d`; no Rust code has changed since.
-- **127 pytest tests passing** on the current tree.
+- **568 Rust tests passing** (`cargo test -p sdnes-core`).
+- **128 pytest tests passing** on the current tree.
 - The repository builds and tests without any ROM present.
 - **Super Bomberman 2 (USA)** is playable. Buttons and gameplay were confirmed in the desktop window.
-- **Super Mario World (USA)** boots, produces audio, draws the title screen with sprites and the Nintendo logo, plays with the keyboard, and the circle transition works. One known problem remains: a black "pick up a shell" popup (Yoshi's Island 1) is partly drawn behind sprites. See the open investigation under Known gaps.
+- **Super Mario World (USA)** boots, produces audio, draws the title screen with sprites and the Nintendo logo, plays with the keyboard, and the circle transition works. One known problem is being checked: the "pick up a shell" popup (Yoshi's Island 1) now draws its text in front of sprites on the probed frame. See the investigation under Known gaps.
 
 ## Layout
 
@@ -78,6 +78,7 @@ Current snapshot, as of commit `36e4b45`:
 - [x] Wide and tall background maps
 - [x] Mode 7 registers, live multiply, plane fetch with flips, centre and repeat modes, drawn as one BG1 layer
 - [x] Colour math on the backdrop, BG layers and mode 7 plane, limited to the math window
+- [x] Window masks through TMW (main screen) and TSW (subscreen), applied per layer
 - [x] Manual controller serial port at `$4016`/`$4017` (strobe, 16-bit serial read)
 - [x] Pad 1 auto-read sets its serial read count as snes9x does; pad 2 is empty by default and reads zero data bits
 - [x] Auto-joypad registers `$4218`–`$421F` filled each frame
@@ -94,19 +95,19 @@ Current snapshot, as of commit `36e4b45`:
 
 ## Known gaps
 
-### Open investigation: Super Mario World popup
+### Super Mario World popup
 
-The "pick up a shell" popup (Yoshi's Island 1) is drawn partly behind the
-yellow box and cloud-floor sprites. Findings so far:
+The "pick up a shell" popup (Yoshi's Island 1) was drawn partly behind the
+yellow box and cloud-floor sprites. With TMW applied, the text is in front on the probed frame. Findings:
 
 - [x] The white text is on BG3. Removing BG3 from the frame removes it.
-- [ ] The black box has not been traced to a layer. Single-layer renders show a
-  black fill where the reference frame shows backdrop blue, so the isolation
-  method is not yet valid. The cause of the black fill is unknown.
-- [ ] Channel 7 HDMA is running on the popup frame and writes the window
-  registers. Window 1 is empty in that frame (`WH0` `$FF`, `WH1` `$00`).
-- [ ] Writes to `$2123`, `$2124`, `$212E` and `$212F` (BG window selection,
-  TMW and TSW) are not stored, so BG window masks are not applied.
+- [x] Text draws in front of the sprites with TMW set (probe frame 4617, one run).
+  The black box is the window-1 area where BG1 and the sprites are clipped. Its
+  colour source is not separately confirmed (ASSUMPTION).
+- [x] Window 1 changes per output line (line probe): x 48..208 from line 39 to
+  117, empty from line 118 (`WH0` `$FF`, `WH1` `$00`).
+- [x] Writes to `$2123`, `$2124`, `$212E` and `$212F` are stored and applied per
+  layer. With TMW set, the popup text draws in front of the sprites on the probed frame.
 - Probes: `scripts/popup_probe.py` (PPU state dump), `scripts/layer_probe.py`
   (single-layer renders), `scripts/layer_analyse.py` (pixel analysis).
 
@@ -133,8 +134,9 @@ yellow box and cloud-floor sprites. Findings so far:
 
 ### PPU
 
-- [ ] BG and OBJ window masks, TMW and TSW (`$212E`, `$212F`) are not
-  implemented. Only the colour math window is applied.
+- [ ] BG3 and OBJ selector bit positions, and the WBGLOG/WOBJLOG logic fields,
+  are ASSUMPTION. BG1 and BG2 selector bits match the snes9x `$2123` relay; the
+  probe frame exercises window 1 only.
 - [ ] Mode 7: no BG2 EXTBG, mosaic, or window masks on the plane.
 - [ ] PPU modes 0 and 2–6, mosaic, hi-res, interlace and offset-per-tile.
 - [ ] Sprite OAM priority rotation (`$2103` bit 7) deferred.

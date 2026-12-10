@@ -1383,3 +1383,53 @@ Known gaps, not changed here:
 ASSUMPTION: an empty pad keeps advancing its read count. This matters only if
 a pad is plugged in during a run.
 ASSUMPTION: auto-read timing is unchanged from the auto-read entry.
+
+## Window masks: TMW and TSW per layer
+
+What changed:
+- `colour.rs`: `WindowRegs` groups the window registers. `clipped_layers(x, &regs)`
+  returns a bit set of the layers whose window test passes at x: BG1 `0x01`,
+  BG2 `0x02`, BG3 `0x04`, OBJ `0x10`.
+- `render.rs`: per pixel, the clipped set is applied to the main screen through
+  TMW and to the subscreen through TSW. A clipped layer is removed from that
+  screen before the front-pixel choice.
+- Register storage is unchanged, so `STATE_VERSION` stays 24. `ppu_registers()`
+  now reports W12SEL, W34SEL, TMW and TSW.
+
+Bit layout used:
+- Each window selector holds two bits per window: high bit enables, low bit
+  inverts (as decided earlier). Window 1 is in the low two bits, window 2 two
+  bits higher.
+- W12SEL: BG1 in bits 3-0, BG2 in bits 7-4. W34SEL: BG3 in bits 3-0, BG4 in
+  bits 7-4 (BG4 not rendered). WOBJSEL: OBJ in bits 3-0; the colour window in
+  bits 7-4, unchanged.
+- WBGLOG `$212A` and WOBJLOG `$212B`: two bits per layer, 0 OR, 1 AND, 2 XOR,
+  3 XNOR. BG1 and OBJ use the low field; BG2 and the colour window use the next.
+
+Evidence:
+- BG1 and BG2 selector bits match the snes9x `$2123` relay (`ppu.cpp` L620-628).
+- TMW and TSW bit meanings (bits 0-3 BG1-BG4, bit 4 OBJ) match the snes9x relay
+  (`clip.cpp` L223-233).
+- One probe frame (Super Mario World popup, window 1, BG1 and OBJ): the text
+  draws in front of the sprites with TMW set. This is one frame of one game and
+  is evidence only for that frame.
+
+ASSUMPTION:
+- BG3 (`$2124`) and OBJ (`$2125`) selector bit positions.
+- WBGLOG and WOBJLOG logic-field positions for every layer.
+- Window 2 for all layers is not exercised by any probe frame.
+
+Tests (Rust 568 = 562 + 6; pytest 128 = 127 + 1):
+- `colour.rs`: `layer_clip_follows_each_layers_selector`,
+  `outside_selector_clips_where_the_window_is_not`,
+  `each_layer_uses_its_own_wbglog_field`.
+- `render.rs` (`window_mask_render_tests`): `object_shows_on_the_main_screen_inside_window_one_when_tmw_is_clear`,
+  `object_is_hidden_on_the_main_screen_inside_window_one_when_tmw_is_set`,
+  `object_is_removed_from_the_subscreen_inside_window_one_when_tsw_is_set`.
+- `tests/test_ppu_registers.py`: `test_window_mask_registers_are_reported`.
+
+Not verified:
+- The mode 7 plane is drawn as BG1 and may take the BG1 mask. No test yet.
+- Force-black from the colour window is unchanged by this commit.
+- Window timing within a line is not modelled; the line probe shows per-line
+  values only.
