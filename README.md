@@ -18,7 +18,7 @@ This is a rough feature-weighted estimate, not a game-compatibility score.
 | Core foundation | 100% | Workspace, scheduler, deterministic state, save-state container |
 | 65C816 CPU | 90% | Extensive opcode coverage, including MVN/MVP (operand order and cycle counts unverified) |
 | Bus, DMA, HDMA and joypad ports | 95% | LoROM and HiROM with header selection, WRAM, mirrors, general DMA, HDMA, cartridge SRAM, manual controller ports `$4016`/`$4017` (pad 2 empty by default), auto-joypad registers; `$4212` bits 0 and 6 not modelled |
-| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks through TMW/TSW (BG3 and window 2 selector bits ASSUMPTION); modes 0 and 2–6 missing |
+| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks through TMW/TSW (BG3 and BG4 $2124 selector bits confirmed by snes9x; OBJ window 2 bits and WBGLOG/WOBJLOG logic fields ASSUMPTION); mode 0 four-BG render (8a); modes 2–6 missing |
 | APU | 95% | All 256 SPC700 opcodes, original IPL boot ROM (block upload protocol), S-DSP voices, BRR, envelope and echo |
 | Desktop frontend | 70% | SDL display, SDL audio, frame loop, keyboard-to-joypad mapping (Return and keypad Enter both send Start); saves, rewind and UI pending |
 | Android | 0% | Planned after the desktop frontend is usable |
@@ -134,14 +134,18 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
 
 ### PPU
 
-- [ ] BG3 and OBJ selector bit positions, and the WBGLOG/WOBJLOG logic fields,
-  are ASSUMPTION. BG1 and BG2 selector bits match the snes9x `$2123` relay; the
-  probe frame exercises window 1 only.
+- [ ] BG3 and BG4 `$2124` selector bits are confirmed by the snes9x relay
+  (`ppu.cpp` L643-655). OBJ `$2125` bits, the WBGLOG/WOBJLOG logic fields and
+  the BG4 logic field (`WBGLOG` bits 7-6) remain ASSUMPTION. BG1 and BG2
+  selector bits match the snes9x `$2123` relay; the probe frame exercises
+  window 1 only.
 - [ ] Mode 7: no BG2 EXTBG or mosaic. EXTBG draws through the BG2 clip table
   in snes9x; direct-colour mode (`$2130` bit 0) not yet checked. The plane
   takes the BG1 window mask, as snes9x does (relayed; one unit test, no game
   frame).
-- [ ] PPU modes 0 and 2–6, mosaic, hi-res, interlace and offset-per-tile.
+- [ ] PPU modes 2–6 still missing: mode 0 drawn in 8a (no frame check yet);
+  modes 3–4 and direct colour in 8b; mode 2 and offset-per-tile in 8c; modes
+  5–6 hi-res in 8d. Mosaic and interlace also open.
 - [ ] Sprite OAM priority rotation (`$2103` bit 7) deferred.
 - [ ] CGWSEL colour-math regions: regions confirmed by a second source;
   numeric encodings still ASSUMPTION.

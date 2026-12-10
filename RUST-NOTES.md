@@ -1441,3 +1441,35 @@ Not verified:
 - Force-black from the colour window is unchanged by this commit.
 - Window timing within a line is not modelled; the line probe shows per-line
   values only.
+
+## Milestone 8a: mode 0 (four 2bpp BGs), BG4 window bit
+
+### What changed
+
+- `render.rs`: mode 0 draws BG1 to BG4 as 2bpp layers in `ORDER_MODE0` (12 steps).
+- `render.rs`: `bg_layers(mode)` selects the layers for each mode. `Layer` gains `cgram_base`: BG1 0, BG2 32, BG3 64, BG4 96.
+- `render.rs`: BG3-top gating (BGMODE bit 3) applies only to mode 1, through `ORDER_BG3_TOP`. Mode 0 ignores that bit.
+- `render.rs`: the backdrop-only early return now applies only to modes other than 0, 1 and 7.
+- `colour.rs`: BG4 window bit (`BG4_BIT`). Window selectors come from `$2124` bits 5-4 (window 1) and 7-6 (window 2). Logic field `WBGLOG` bits 7-6.
+- Tests: 4 new (`mode0_render_tests` x3 in `render.rs`, `bg4_window_tests` x1 in `colour.rs`).
+
+### Sources
+
+- snes9x `DO_BG` (`gfx.cpp` L346-411, mode 0 at L376-381): depths and palette bases.
+- snes9x `$2124` handler (`ppu.cpp` L643-655): BG3 and BG4 window bits.
+- snes9x `$2105` handling (`ppu.cpp` L360-370): BG3 priority only when `$2105 & 0x0F == 0x09`.
+
+### ASSUMPTION
+
+- The mode 0 depth-to-`Step` mapping is derived from the relayed `DO_BG` depths. There is one source for it.
+- `WBGLOG` bits 7-6 (BG4 logic field) are ASSUMPTION.
+
+### Not verified
+
+- No frame-dump comparison for mode 0 yet. Tests cover the layer sampling, palette bases, order and window bit only.
+
+### Verification
+
+- `cargo test -p sdnes-core`: 573 passed, 0 failed.
+- `python -m pytest -q`: 128 passed.
+- fmt and clippy clean.
