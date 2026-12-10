@@ -1,12 +1,13 @@
 //! Background and sprite rendering, and the framebuffer (milestones 7c, 7e, 7f).
 //!
-//! Scope: BG mode 1 on three layers, 8x8 and 16x16 tiles, per-tile flips and
-//! priority, the BG3-on-top bit, INIDISP brightness, forced blank, the TM and
-//! TS layer enables, and colour math (see `colour.rs`) on the backdrop, BG and
-//! sprite layers, limited to the math window. Sprites are drawn in mode 1 only
-//! (milestone 7e part 2b). Other modes draw the backdrop, unblended, until later
-//! milestones add them. BG/OBJ windows, mosaic, mode 7 and hi-res are not
-//! modelled.
+//! Scope: BG modes 0, 1, 3 and 4 (2bpp, 4bpp and 8bpp layers, 8x8 and 16x16
+//! tiles, per-tile flips and priority), the mode 7 plane, the BG3-on-top bit
+//! (mode 1), INIDISP brightness, forced blank, the TM and TS layer enables,
+//! direct colour (CGWSEL bit 0), and colour math (see `colour.rs`) on the
+//! backdrop, BG and sprite layers, limited to the math window. Sprites are
+//! drawn in the modes above. Modes 2, 5 and 6 draw the backdrop, unblended,
+//! until later milestones add them. Mosaic, offset-per-tile and hi-res are
+//! not modelled.
 //!
 //! A line is drawn when its scanline-start event fires, from register and VRAM
 //! state at that moment, so writes made partway through a line show on the next
@@ -111,6 +112,20 @@ const ORDER_MODE0: [Step; 12] = [
     Step::Bg(3, false),
 ];
 
+/// Modes 3 and 4 front to back. BG1 at D+15/7 and BG2 at D+11/3 (gfx.cpp DO_BG,
+/// modes 2-5). With D = 32: OBJ3 48, BG1 hi 47, OBJ2 44, BG2 hi 43, OBJ1 40,
+/// BG1 lo 39, OBJ0 36, BG2 lo 35. ASSUMPTION: derived from DO_BG, one source.
+const ORDER_MODE34: [Step; 8] = [
+    Step::Obj(3),
+    Step::Bg(0, true),
+    Step::Obj(2),
+    Step::Bg(1, true),
+    Step::Obj(1),
+    Step::Bg(0, false),
+    Step::Obj(0),
+    Step::Bg(1, false),
+];
+
 /// Mode 7 front to back. The plane is depth D+7 (tileimpl.h L513-522,
 /// gfx.cpp L413-418); sprites are D+4+4p (gfx.cpp L785). With D = 32 the
 /// plane sits between OBJ 1 (40) and OBJ 0 (36).
@@ -131,7 +146,7 @@ const BG_LINE_OFFSET: usize = 1;
 /// Per-layer setup, copied from the registers once per line.
 #[derive(Clone, Copy)]
 struct Layer {
-    /// Colour depth: 2 or 4 bits per pixel.
+    /// Colour depth: 2, 4 or 8 bits per pixel.
     bpp: u8,
     /// BGnSC. Bits 7-2: tilemap base in 2 KB steps. Bits 1-0: map size.
     screen: u8,
@@ -143,12 +158,14 @@ struct Layer {
     vscroll: u16,
     /// First CGRAM index of this layer's colour block (mode 0 gives each BG one).
     cgram_base: u8,
+    /// 8bpp layer drawn as direct colour (CGWSEL bit 0).
+    direct: bool,
 }
 
 impl Layer {
     /// Colour index (palette already applied) and tile priority, or None when
     /// the pixel is transparent.
-    fn sample(&self, vram: &[u8], x: usize, y: usize) -> Option<(u8, bool)> {
+    fn sample(&self, vram: &[u8], x: usize, y: usize) -> Option<(Colour, bool)> {
         let tile_size = if self.big_tiles { 16 } else { 8 };
         // Bit 0 of the size makes the map 64 tiles wide; bit 1 makes it 64
         // tall. ASSUMPTION.
@@ -184,15 +201,27 @@ impl Layer {
 
         let index = match self.bpp {
             2 => sample_2bpp(vram, self.char_base, tile, fx, fy),
-            _ => sample_4bpp(vram, self.char_base, tile, fx, fy),
+            4 => sample_4bpp(vram, self.char_base, tile, fx, fy),
+            _ => sample_8bpp(vram, self.char_base, tile, fx, fy),
         };
         if index == 0 {
             return None;
         }
         let palette = ((entry >> 10) & 0x07) as u8;
+        let priority = (entry & ENTRY_PRIORITY) != 0;
+        if self.direct {
+            return Some((
+                Colour::Direct(colour::direct_colour(index, palette)),
+                priority,
+            ));
+        }
+        if self.bpp == 8 {
+            // 8bpp tiles ignore the tilemap palette bits. ASSUMPTION.
+            return Some((Colour::Index(self.cgram_base + index), priority));
+        }
         Some((
-            self.cgram_base + ((palette << self.bpp) | index),
-            (entry & ENTRY_PRIORITY) != 0,
+            Colour::Index(self.cgram_base + ((palette << self.bpp) | index)),
+            priority,
         ))
     }
 }
@@ -203,6 +232,13 @@ struct ObjPixel {
     index: u8,
     priority: u8,
     palette: u8,
+}
+
+/// The colour a layer supplies: a CGRAM index, or a direct colour word.
+#[derive(Clone, Copy)]
+enum Colour {
+    Index(u8),
+    Direct(u16),
 }
 
 /// Which layer supplied a pixel, for colour math.
@@ -239,9 +275,27 @@ fn sample_4bpp(vram: &[u8], base: usize, tile: usize, fx: usize, fy: usize) -> u
     plane_pair(vram_word(vram, row), fx) | (plane_pair(vram_word(vram, row + 16), fx) << 2)
 }
 
+/// 8bpp tile: 64 bytes. Planes 0-1 in the first 16 bytes, planes 2-3 at +16,
+/// planes 4-5 at +32 and planes 6-7 at +48. ASSUMPTION: layout from memory.
+fn sample_8bpp(vram: &[u8], base: usize, tile: usize, fx: usize, fy: usize) -> u8 {
+    let row = base + tile * 64 + fy * 2;
+    plane_pair(vram_word(vram, row), fx)
+        | (plane_pair(vram_word(vram, row + 16), fx) << 2)
+        | (plane_pair(vram_word(vram, row + 32), fx) << 4)
+        | (plane_pair(vram_word(vram, row + 48), fx) << 6)
+}
+
 /// BGnNBA nibble to a character base in bytes, in 8 KB units. ASSUMPTION.
 fn nibble_base(nibble: u8) -> usize {
     usize::from(nibble) << 13
+}
+
+/// The BGR555 word for a layer's colour: a CGRAM entry, or a direct colour word.
+fn colour_word(cgram: &Cgram, source_colour: Colour) -> u16 {
+    match source_colour {
+        Colour::Index(index) => cgram_word(cgram, index),
+        Colour::Direct(word) => word,
+    }
 }
 
 fn cgram_word(cgram: &Cgram, index: u8) -> u16 {
@@ -257,15 +311,31 @@ fn scaled(colour: u16, brightness: u8) -> u16 {
 }
 
 /// Mode 7: the plane is the only BG layer, so its pixel stands in for layer 0
-/// at priority clear, and layers 1 and 2 are removed.
+/// at priority clear, and layers 1 and 2 are removed. With direct colour on
+/// (CGWSEL bit 0), the plane index is a direct colour with palette 0.
 fn mode7_override(
-    raw: [Option<(u8, bool)>; 4],
+    raw: [Option<(Colour, bool)>; 4],
     plane: Option<&[Option<u8>; FB_WIDTH]>,
     x: usize,
-) -> [Option<(u8, bool)>; 4] {
+    direct: bool,
+) -> [Option<(Colour, bool)>; 4] {
     match plane {
         None => raw,
-        Some(row) => [row[x].map(|index| (index, false)), None, None, None],
+        Some(row) => {
+            let plane_colour = |index: u8| {
+                if direct {
+                    Colour::Direct(colour::direct_colour(index, 0))
+                } else {
+                    Colour::Index(index)
+                }
+            };
+            [
+                row[x].map(|index| (plane_colour(index), false)),
+                None,
+                None,
+                None,
+            ]
+        }
     }
 }
 
@@ -282,14 +352,14 @@ fn fill_row(fb: &mut [u8], word: u16) {
 }
 
 /// The front-most opaque pixel among the layers enabled in `mask`, as
-/// (source, CGRAM index). `order` runs front to back. `obj` is the winning
+/// (source, colour). `order` runs front to back. `obj` is the winning
 /// sprite pixel of this column, if any.
 fn front_pixel(
-    raw: &[Option<(u8, bool)>; 4],
+    raw: &[Option<(Colour, bool)>; 4],
     obj: Option<ObjPixel>,
     order: &[Step],
     mask: u8,
-) -> Option<(Source, u8)> {
+) -> Option<(Source, Colour)> {
     order.iter().find_map(|&step| match step {
         Step::Bg(layer, high) => {
             if ((mask >> layer) & 1) == 0 {
@@ -305,7 +375,7 @@ fn front_pixel(
                 return None;
             }
             obj.filter(|pixel| pixel.priority == priority)
-                .map(|pixel| (Source::Obj(pixel.palette), pixel.index))
+                .map(|pixel| (Source::Obj(pixel.palette), Colour::Index(pixel.index)))
         }
     })
 }
@@ -412,6 +482,7 @@ impl Ppu {
         let fixed = self.fixed_colour;
         let backdrop = cgram_word(&self.cgram, 0);
         let mode = bgmode & 0x07;
+        let direct = colour::direct_colour_on(cgwsel);
         let layers = self.bg_layers(mode);
         // Mode 7: this line's plane pixels, from the mode 7 registers.
         let plane = if (bgmode & 0x07) == 7 {
@@ -422,6 +493,7 @@ impl Ppu {
         let order: &[Step] = match mode {
             7 => &ORDER_MODE7,
             0 => &ORDER_MODE0,
+            3 | 4 => &ORDER_MODE34,
             // BG3 in front is mode 1 only: snes9x sets BG3Priority for $2105 & 0x0F == 0x09.
             1 if (bgmode & BGMODE_BG3_TOP) != 0 => &ORDER_BG3_TOP,
             _ => &ORDER_NORMAL,
@@ -444,7 +516,7 @@ impl Ppu {
             fb.fill(0);
             return;
         }
-        if !matches!(mode, 0 | 1 | 7) {
+        if !matches!(mode, 0 | 1 | 3 | 4 | 7) {
             fill_row(fb, scaled(backdrop, brightness));
             return;
         }
@@ -454,7 +526,7 @@ impl Ppu {
         let sub_layers = colour::subscreen_layers_on(cgwsel);
         for (x, &obj_pixel) in obj.iter().enumerate() {
             let raw = layers.map(|layer| layer.and_then(|l| l.sample(vram, x, line)));
-            let raw = mode7_override(raw, plane.as_ref(), x);
+            let raw = mode7_override(raw, plane.as_ref(), x, direct);
             let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
             // Window masks: a layer clipped at this pixel is removed from the
             // screen that its TMW (main) or TSW (sub) bit selects.
@@ -471,7 +543,7 @@ impl Ppu {
             // Main pixel: the layer's colour, or the backdrop when nothing is
             // opaque. Force-black zeroes it before math.
             let (source, main_word) = match main {
-                Some((source, index)) => (source, cgram_word(cgram, index)),
+                Some((source, pixel_colour)) => (source, colour_word(cgram, pixel_colour)),
                 None => (Source::Backdrop, backdrop),
             };
             let forced_black = colour::force_black(cgwsel, in_window);
@@ -479,7 +551,7 @@ impl Ppu {
 
             // Subscreen pixel: a layer's colour, or the fixed colour (COLDATA).
             let sub_word = match sub {
-                Some((_, index)) => cgram_word(cgram, index),
+                Some((_, pixel_colour)) => colour_word(cgram, pixel_colour),
                 None => fixed,
             };
 
@@ -501,8 +573,9 @@ impl Ppu {
 
     /// Background layers for `mode`, BG1 to BG4. Mode 0: four 2bpp layers, each
     /// with its own 32-colour CGRAM block (snes9x DO_BG palettes 0, 32, 64, 96).
-    /// Mode 1: BG1 and BG2 4bpp, BG3 2bpp. Other modes draw no layers here; mode 7
-    /// supplies its own plane.
+    /// Mode 1: BG1 and BG2 4bpp, BG3 2bpp. Modes 3 and 4: BG1 8bpp, then BG2 4bpp
+    /// (mode 3) or 2bpp (mode 4). Other modes draw no layers here; mode 7 supplies
+    /// its own plane.
     fn bg_layers(&self, mode: u8) -> [Option<Layer>; 4] {
         let bgmode = self.reg(BGMODE);
         let nba12 = self.reg(BG12NBA);
@@ -526,6 +599,7 @@ impl Ppu {
             BGMODE_BG3_BIG,
             BGMODE_BG4_BIG,
         ];
+        let direct = colour::direct_colour_on(self.reg(colour::CGWSEL));
         let layer = |n: usize, bpp: u8, cgram_base: u8| Layer {
             bpp,
             screen: screens[n],
@@ -534,6 +608,7 @@ impl Ppu {
             hscroll: scroll[2 * n],
             vscroll: scroll[2 * n + 1],
             cgram_base,
+            direct: bpp == 8 && direct,
         };
         match mode {
             0 => [
@@ -548,6 +623,8 @@ impl Ppu {
                 Some(layer(2, 2, 0)),
                 None,
             ],
+            3 => [Some(layer(0, 8, 0)), Some(layer(1, 4, 0)), None, None],
+            4 => [Some(layer(0, 8, 0)), Some(layer(1, 2, 0)), None, None],
             _ => [None; 4],
         }
     }
@@ -1229,6 +1306,7 @@ mod bg_line_offset_tests {
             hscroll: 0,
             vscroll,
             cgram_base: 0,
+            direct: false,
         }
     }
 
@@ -1532,5 +1610,123 @@ mod mode0_render_tests {
     fn bgmode_bit_3_does_not_move_bg3_in_mode_0() {
         assert_eq!(bg1_bg3_pixel(0x08), 0x001F);
         assert_eq!(bg1_bg3_pixel(0x00), 0x001F);
+    }
+}
+
+#[cfg(test)]
+mod mode34_render_tests {
+    use super::*;
+
+    fn set_colour(p: &mut Ppu, index: u8, colour: u16) {
+        p.write(CGADD, index);
+        p.write(CGDATA, colour as u8);
+        p.write(CGDATA, (colour >> 8) as u8);
+    }
+
+    /// Writes a mode 7 register pair: the low byte first, then the high byte.
+    fn set_pair(p: &mut Ppu, addr: u16, value: u16) {
+        p.write(addr, value as u8);
+        p.write(addr, (value >> 8) as u8);
+    }
+
+    fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
+        let i = (y * FB_WIDTH + x) * 2;
+        u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
+    }
+
+    /// Writes one tilemap entry as a little-endian VRAM word.
+    fn put_entry(p: &mut Ppu, addr: usize, entry: u16) {
+        let [low, high] = entry.to_le_bytes();
+        p.vram.bytes_mut()[addr] = low;
+        p.vram.bytes_mut()[addr + 1] = high;
+    }
+
+    /// Mode 3 at full brightness, backdrop black, BG1 map and characters at 0.
+    /// Tile 1 is an 8bpp tile at VRAM 0x40 with colour index 7 on every pixel
+    /// of all eight rows: planes 0-2 set, plane 3 clear.
+    fn mode3_scene() -> Ppu {
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x0F);
+        p.write(BGMODE, 0x03);
+        p.write(BG1SC, 0x00);
+        p.write(BG12NBA, 0x00);
+        set_colour(&mut p, 0, 0x0000);
+        for fy in 0..8 {
+            let row = 0x40 + fy * 2;
+            p.vram.bytes_mut()[row] = 0xFF; // planes 0 (low byte)
+            p.vram.bytes_mut()[row + 1] = 0xFF; // plane 1 (high byte)
+            p.vram.bytes_mut()[row + 16] = 0xFF; // plane 2 (low byte)
+        }
+        p
+    }
+
+    #[test]
+    fn mode3_bg1_index_is_the_cgram_entry_and_palette_bits_are_ignored() {
+        let mut p = mode3_scene();
+        set_colour(&mut p, 7, 0x03E0);
+        put_entry(&mut p, 0x0000, 0x0001 | (3 << 10));
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x03E0);
+    }
+
+    #[test]
+    fn mode3_direct_colour_takes_its_palette_bits_from_the_entry() {
+        let mut p = mode3_scene();
+        p.write(colour::CGWSEL, 0x01); // direct colour on
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        put_entry(&mut p, 0x0000, 0x0001 | (6 << 10));
+        p.render_line(0);
+        // Index 7, palette 6: red 28, green 2 (palette bit 1), blue 4 (palette bit 2).
+        assert_eq!(pixel(&p, 0, 0), 28 | (2 << 5) | (4 << 10));
+        put_entry(&mut p, 0x0000, 0x0001);
+        p.render_line(0);
+        // Palette 0: red only.
+        assert_eq!(pixel(&p, 0, 0), 28);
+    }
+
+    /// Mode 7 with an identity matrix, plane on the main screen, plane index 5
+    /// at the origin (as in the mode 7 tests), and the given CGWSEL.
+    fn mode7_scene(cgwsel: u8) -> Ppu {
+        let mut p = Ppu::default();
+        set_pair(&mut p, M7A, 0x0100);
+        set_pair(&mut p, M7D, 0x0100);
+        p.write(BGMODE, 0x07);
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        p.write(colour::CGWSEL, cgwsel);
+        p.vram.bytes_mut()[17] = 5;
+        p.write(INIDISP, 0x0F);
+        p
+    }
+
+    #[test]
+    fn mode7_plane_index_is_a_direct_colour_when_cgwsel_bit_0_is_set() {
+        let mut direct_on = mode7_scene(0x01);
+        direct_on.render_line(0);
+        // Plane index 5 with palette 0: red 20.
+        assert_eq!(pixel(&direct_on, 0, 0), 20);
+
+        let mut direct_off = mode7_scene(0x00);
+        set_colour(&mut direct_off, 5, 0x001F);
+        direct_off.render_line(0);
+        assert_eq!(pixel(&direct_off, 0, 0), 0x001F);
+    }
+
+    #[test]
+    fn mode4_bg2_is_2bpp_with_cgram_block_zero() {
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x0F);
+        p.write(BGMODE, 0x04);
+        p.write(BG12NBA, 0x10); // BG2 characters at $2000
+        p.write(BG2SC, 0x04); // BG2 map at $0800
+        set_colour(&mut p, 1, 0x7C00);
+        for fy in 0..8 {
+            // Tile 1 (2bpp, 16 bytes) at $2010: plane 0 set on every row.
+            p.vram.bytes_mut()[0x2010 + fy * 2] = 0xFF;
+        }
+        put_entry(&mut p, 0x0800, 0x0001);
+        p.write(MAIN_SCREEN_ENABLE, 0x02);
+        p.render_line(0);
+        assert_eq!(pixel(&p, 0, 0), 0x7C00);
     }
 }

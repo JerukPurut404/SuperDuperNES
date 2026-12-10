@@ -50,6 +50,28 @@ const BG2_BIT: u8 = 0x02;
 const BG3_BIT: u8 = 0x04;
 const OBJ_BIT: u8 = 0x10;
 
+/// CGWSEL bit 0: direct colour for 8bpp layers and the mode 7 plane.
+const DIRECT_COLOUR: u8 = 0x01;
+
+/// Whether direct colour is on (CGWSEL bit 0).
+pub fn direct_colour_on(cgwsel: u8) -> bool {
+    (cgwsel & DIRECT_COLOUR) != 0
+}
+
+/// Direct colour word for a pixel index and the tilemap palette bits, before
+/// brightness scaling. Channels as relayed from S9xBuildDirectColourMaps:
+/// red from index bits 2-0 and palette bit 0, green from index bits 5-3 and
+/// palette bit 1, blue from index bits 7-6 and palette bit 2. ASSUMPTION:
+/// BUILD_PIXEL puts red in bits 4-0, green in 9-5 and blue in 14-10.
+pub fn direct_colour(index: u8, palette: u8) -> u16 {
+    let c = u16::from(index);
+    let p = u16::from(palette & 0x07);
+    let red = ((c & 0x07) << 2) | ((p & 0x01) << 1);
+    let green = ((c & 0x38) >> 1) | (p & 0x02);
+    let blue = ((c & 0xC0) >> 3) | (p & 0x04);
+    red | (green << 5) | (blue << 10)
+}
+
 /// Whether the subscreen shows BG layers (CGWSEL bit 1).
 pub fn subscreen_layers_on(cgwsel: u8) -> bool {
     (cgwsel & SUB_LAYERS_ON) != 0
@@ -127,7 +149,7 @@ pub struct WindowRegs {
 }
 
 /// The layers a window mask clips at pixel x, as TMW/TSW bits (bit 0 BG1,
-/// bit 1 BG2, bit 2 BG3, bit 4 OBJ). A layer is clipped where its window is
+/// bit 1 BG2, bit 2 BG3, bit 3 BG4, bit 4 OBJ). A layer is clipped where its window is
 /// active. A layer with no enabled window is never clipped.
 pub fn clipped_layers(x: usize, regs: &WindowRegs) -> u8 {
     let layers = [
@@ -403,5 +425,25 @@ mod bg4_window_tests {
         assert_eq!(clipped_layers(5, &regs(0x20)), 0);
         // 0x02: BG3 window 1 enabled, not inverted; BG4 is not clipped.
         assert_eq!(clipped_layers(15, &regs(0x02)), BG3_BIT);
+    }
+}
+
+#[cfg(test)]
+mod direct_colour_tests {
+    use super::*;
+
+    #[test]
+    fn direct_colour_places_index_and_palette_bits() {
+        assert_eq!(direct_colour(0x00, 0), 0);
+        // Index bits 2-0 are red bits 4-2: index 7 gives red 28.
+        assert_eq!(direct_colour(0x07, 0), 28);
+        // Palette bit 0 is red bit 1.
+        assert_eq!(direct_colour(0x00, 1), 2);
+        // Index bits 5-3 are green bits 4-2: index 0x38 gives green 28.
+        assert_eq!(direct_colour(0x38, 0), 28 << 5);
+        // Index bits 7-6 are blue bits 4-3: index 0xC0 gives blue 24.
+        assert_eq!(direct_colour(0xC0, 0), 24 << 10);
+        // Palette bits 1 and 2 are green bit 1 and blue bit 2.
+        assert_eq!(direct_colour(0x00, 6), (2 << 5) | (4 << 10));
     }
 }
