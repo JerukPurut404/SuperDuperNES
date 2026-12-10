@@ -18,7 +18,7 @@ This is a rough feature-weighted estimate, not a game-compatibility score.
 | Core foundation | 100% | Workspace, scheduler, deterministic state, save-state container |
 | 65C816 CPU | 90% | Extensive opcode coverage, including MVN/MVP (operand order and cycle counts unverified) |
 | Bus, DMA, HDMA and joypad ports | 95% | LoROM and HiROM with header selection, WRAM, mirrors, general DMA, HDMA, cartridge SRAM, manual controller ports `$4016`/`$4017` (pad 2 empty by default), auto-joypad registers; `$4212` bits 0 and 6 not modelled |
-| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks through TMW/TSW (BG3 and BG4 $2124 selector bits confirmed by snes9x; OBJ window 2 bits and WBGLOG/WOBJLOG logic fields ASSUMPTION); mode 0 four-BG render (8a); modes 2–6 missing |
+| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks through TMW/TSW (BG3 and BG4 $2124 selector bits confirmed by snes9x; OBJ window 2 bits and WBGLOG/WOBJLOG logic fields ASSUMPTION); mode 0 four-BG render (8a); modes 3-4, 8bpp and direct colour (8b); modes 2, 5 and 6 missing |
 | APU | 95% | All 256 SPC700 opcodes, original IPL boot ROM (block upload protocol), S-DSP voices, BRR, envelope and echo |
 | Desktop frontend | 70% | SDL display, SDL audio, frame loop, keyboard-to-joypad mapping (Return and keypad Enter both send Start); saves, rewind and UI pending |
 | Android | 0% | Planned after the desktop frontend is usable |
@@ -143,7 +143,7 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
   in snes9x; direct-colour mode (`$2130` bit 0) not yet checked. The plane
   takes the BG1 window mask, as snes9x does (relayed; one unit test, no game
   frame).
-- [ ] PPU modes 2–6 still missing: mode 0 drawn in 8a (no frame check yet);
+- [ ] PPU modes 2, 5 and 6 still missing: modes 0 (8a) and 3-4 with direct colour (8b) drawn, no frame check yet;
   modes 3–4 and direct colour in 8b; mode 2 and offset-per-tile in 8c; modes
   5–6 hi-res in 8d. Mosaic and interlace also open.
 - [ ] Sprite OAM priority rotation (`$2103` bit 7) deferred.

@@ -1473,3 +1473,35 @@ Not verified:
 - `cargo test -p sdnes-core`: 573 passed, 0 failed.
 - `python -m pytest -q`: 128 passed.
 - fmt and clippy clean.
+
+## Milestone 8b: modes 3 and 4, 8bpp layers, direct colour
+
+What changed
+- Mode 3: BG1 is 8bpp (tilemap palette bits ignored), BG2 is 4bpp.
+- Mode 4: BG1 is 8bpp, BG2 is 2bpp.
+- Direct colour (CGWSEL bit 0) applies to 8bpp layers and, with palette 0, to the mode 7 plane.
+- scaled() (brightness) rounds each channel to nearest instead of flooring.
+- Comment fixes: direct colour output uses the CGRAM layout; the 8bpp plane layout is confirmed.
+
+Sources (snes9x, relayed; not copied)
+- tile.cpp case 8 (L448-456): 8bpp, PaletteShift 0, PaletteMask 0; DirectColourMode from $2130 bit 0.
+- tile.cpp L82-95 (ConvertTile8): planes 0-1 at bytes 0-15, 2-3 at 16-31, 4-5 at 32-47, 6-7 at 48-63.
+- gfx.cpp L146-153 (S9xBuildDirectColourMaps); tileimpl.h L118-127 (SelectPalette).
+- gfx.cpp L389-407 (DO_BG calls for modes 2-5): BG1 StartPalette 0.
+- globals.cpp L90-91 and L104-105 (mul_brightness rows 1 and 8): round(v * b / 15).
+
+ASSUMPTION
+- The mode 3/4 depth order (ORDER_MODE34) is derived from the relayed DO_BG depths. One source.
+- The relay does not name the DO_BG parameters. Reading the 4th as hi-res (mode 5 only) and the
+  5th as offset-per-tile (modes 2 and 4) is ASSUMPTION until 8c.
+- Brightness rounding is checked against rows 1 and 8 only. Rows 2-7 and 9-14 are not relayed.
+- Direct colour is applied before colour math and brightness (not relayed).
+- snes9x bakes brightness into DirectColourMaps; this core applies scaled() to the colour word.
+  Equivalence is not checked.
+
+Not verified
+- No game frame has been compared for modes 3 and 4.
+- Direct colour tests use hand-built words, not a ROM.
+
+Verification
+- Chain counts for this milestone are recorded in the commit message.
