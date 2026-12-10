@@ -176,7 +176,7 @@ impl Layer {
         match &self.offset {
             None => self.sample(vram, x, y),
             Some(table) => {
-                let (h, v) = table.scroll_for(vram, x, y, self.hscroll, self.vscroll);
+                let (h, v) = table.scroll_for(vram, x, self.hscroll, self.vscroll);
                 self.sample_with(vram, x, y, h, v)
             }
         }
@@ -651,6 +651,7 @@ impl Ppu {
                 enable: 0x2000 << n,
                 row_delta,
                 vertical_in_entry: row_delta == 0,
+                big: (bgmode & BGMODE_BG3_BIG) != 0,
             });
             l
         };

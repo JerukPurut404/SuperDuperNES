@@ -1,19 +1,27 @@
-//! Offset-per-tile (milestone 8c). In modes 2, 4 and 6, BG3's tilemap is read
-//! as an offset table for BG1 and BG2: each 8-pixel column of the layer can
-//! take its horizontal and vertical scroll from a BG3 entry.
+//! Offset-per-tile (milestone 8c). In modes 2 and 4, BG3's tilemap is read as
+//! an offset table for BG1 and BG2: each 8-pixel column of the layer can take
+//! its horizontal and vertical scroll from a BG3 entry. The entries are 8x8
+//! cells, or 16x16 cells when BG3 uses 16x16 tiles (BGMODE bit 6).
 //!
-//! Sources: snes9x DO_BG (gfx.cpp L346-372) and DrawBackgroundOffset (gfx.cpp
-//! L1232-1458), relayed in part. Confirmed by the relay: the DO_BG parameter
-//! meanings, BG3 as the table, the enable bits (0x2000 << bg), the leftmost
-//! column rule, the horizontal and vertical application, and the 8x8 column
-//! wrap.
+//! Sources: snes9x DO_BG and DrawBackgroundOffset (gfx.cpp L346-372 and
+//! L1232-1458), relayed in part. Relayed and used here:
+//! - The table row is BG3VOFS alone. snes9x stores BG3VOFS + 1 per line and
+//!   subtracts 1 on read, so VOff is the register value. The output line is
+//!   not added (relay Q1 and Q3).
+//! - Column: ((BG3HOFS + Left - 1) & mask) >> 3, with mask 0x1FF for 8x8 cells
+//!   and 0x3FF for 16x16 cells. For 16x16 cells the entry index is that column
+//!   halved. Indices past 32 move to the second screen block.
+//! - Rows: BG3VOFS >> shift for horizontal entries, and (BG3VOFS + VOffOff) >>
+//!   shift for vertical entries. Shift is 3 for 8x8 cells and 4 for 16x16.
+//! - Enable bits: 0x2000 << bg (BG1 bit 13, BG2 bit 14).
+//! - Leftmost column: the first 8 - (hscroll & 7) pixels keep the layer's own
+//!   scroll.
 //!
-//! ASSUMPTION: the BG3 row is taken from (output line + BG3VOFS), so the table
-//! row for line y is one line behind BG3's own display line. The relay summary
-//! shows VOff without the line term. Confirm the exact expression by relay.
-//!
-//! NOT IMPLEMENTED: BG3 16x16 offset cells. Layers with BG3 16x16 use the 8x8
-//! path until the 16x16 lookup is relayed.
+//! Relay Q4 (answered): the table row has no output-line term. It is computed
+//! per line from BG3VOFS alone, so the table row changes only when BG3VOFS
+//! changes, not down the screen. This is a source result that looks unusual
+//! for hardware, so it needs a frame check. No frame has been compared; mode 2
+//! and mode 4 rendering is unverified.
 
 /// Entry bit 15, mode 4 only: the entry is a vertical offset, not horizontal.
 const VERTICAL_BIT: u16 = 0x8000;
@@ -23,44 +31,41 @@ const VERTICAL_BIT: u16 = 0x8000;
 pub struct Table {
     /// BG3SC: map base in bits 7-2, map size in bits 1-0.
     pub screen: u8,
-    /// BG3HOFS and BG3VOFS, 10 bits each.
+    /// BG3HOFS, 10 bits.
     pub hscroll: u16,
+    /// BG3VOFS, 10 bits. It also selects the table row.
     pub vscroll: u16,
     /// Entry bit that enables offsets for this layer: 0x2000 for BG1, 0x4000 for BG2.
     pub enable: u16,
-    /// Rows below the horizontal lookup for the vertical one: 8 in mode 2
-    /// (DO_BG voffoff), 0 in mode 4.
+    /// Added to vscroll before the vertical row: 8 in mode 2 (DO_BG voffoff), 0 in mode 4.
     pub row_delta: usize,
-    /// Mode 4: one entry gives either a horizontal offset or, with bit 15 set,
-    /// a vertical one.
+    /// Mode 4: bit 15 of an entry marks it as a vertical offset.
     pub vertical_in_entry: bool,
+    /// BG3 uses 16x16 tiles (BGMODE bit 6): 16-pixel offset cells.
+    pub big: bool,
 }
 
 impl Table {
-    /// Horizontal and vertical scroll for screen pixel (x, y). Where no offset
-    /// applies, the layer's own `base_h` and `base_v` are returned.
-    pub fn scroll_for(
-        &self,
-        vram: &[u8],
-        x: usize,
-        y: usize,
-        base_h: u16,
-        base_v: u16,
-    ) -> (u16, u16) {
+    /// Horizontal and vertical scroll for screen column x. Where no offset
+    /// applies, the layer's own base_h and base_v are returned.
+    pub fn scroll_for(&self, vram: &[u8], x: usize, base_h: u16, base_v: u16) -> (u16, u16) {
         let fine = base_h & 7;
-        // The leftmost column, up to the layer's first tile boundary, is never
-        // offset (snes9x gfx.cpp L1314-1327).
+        // The leftmost part of the line, up to the layer's first tile boundary,
+        // is never offset (snes9x gfx.cpp L1314-1327).
         let first = usize::from(8 - fine);
         if x < first {
             return (base_h, base_v);
         }
         // Start of the 8-pixel column that holds x (snes9x Left).
         let left = first + (x - first) / 8 * 8;
-        // Table column: snes9x HOffTile = ((HOff + Left - 1) & 0x1FF) >> 3 for 8x8 cells.
-        let col = ((usize::from(self.hscroll) + left - 1) & 0x1FF) >> 3;
-        // Table row for this line (ASSUMPTION, see the module note).
-        let line = y + usize::from(self.vscroll);
-        let entry_h = entry(vram, self.screen, col, line >> 3);
+        // 8x8 cells: 512-pixel offset space. 16x16 cells: 1024 pixels.
+        let (width_mask, cell_bits): (usize, u32) =
+            if self.big { (0x03FF, 4) } else { (0x01FF, 3) };
+        // snes9x HOffTile, with the column halved for 16x16 cells.
+        let column = (usize::from(self.hscroll) + left - 1) & width_mask;
+        let cell_x = column >> cell_bits;
+        let scroll = usize::from(self.vscroll);
+        let entry_h = entry(vram, self.screen, cell_x, scroll >> cell_bits);
         let (h_cell, v_cell) = if self.vertical_in_entry {
             if (entry_h & VERTICAL_BIT) != 0 {
                 (0, entry_h)
@@ -68,10 +73,8 @@ impl Table {
                 (entry_h, 0)
             }
         } else {
-            (
-                entry_h,
-                entry(vram, self.screen, col, (line + self.row_delta) >> 3),
-            )
+            let v_row = (scroll + self.row_delta) >> cell_bits;
+            (entry_h, entry(vram, self.screen, cell_x, v_row))
         };
         let mut h = base_h;
         let mut v = base_v;
@@ -120,7 +123,7 @@ mod tests {
         vram[addr + 1] = high;
     }
 
-    /// Mode 2 table: BG3 map at $0000, BG1 enable bit, row delta 8.
+    /// Mode 2 table: BG3 map at $0000, BG1 enable bit, row delta 8, 8x8 cells.
     fn table_mode2() -> Table {
         Table {
             screen: 0x00,
@@ -129,6 +132,7 @@ mod tests {
             enable: 0x2000,
             row_delta: 8,
             vertical_in_entry: false,
+            big: false,
         }
     }
 
@@ -137,12 +141,12 @@ mod tests {
         let mut vram = blank();
         put(&mut vram, 0, 0x2010);
         let t = table_mode2();
-        assert_eq!(t.scroll_for(&vram, 0, 0, 0, 0), (0, 0));
-        assert_eq!(t.scroll_for(&vram, 7, 0, 0, 0), (0, 0));
-        // Fine scroll 3: the leftmost column is x 0-4. From x 5 the entry
+        assert_eq!(t.scroll_for(&vram, 0, 0, 0), (0, 0));
+        assert_eq!(t.scroll_for(&vram, 7, 0, 0), (0, 0));
+        // Fine scroll 3: the leftmost part is x 0-4. From x 5 the entry
         // applies and the fine scroll stays in the low bits.
-        assert_eq!(t.scroll_for(&vram, 4, 0, 3, 0), (3, 0));
-        assert_eq!(t.scroll_for(&vram, 5, 0, 3, 0), (0x13, 0));
+        assert_eq!(t.scroll_for(&vram, 4, 3, 0), (3, 0));
+        assert_eq!(t.scroll_for(&vram, 5, 3, 0), (0x13, 0));
     }
 
     #[test]
@@ -150,10 +154,10 @@ mod tests {
         let mut vram = blank();
         put(&mut vram, 0, 0x2010);
         let t = table_mode2();
-        assert_eq!(t.scroll_for(&vram, 8, 0, 0, 0), (0x10, 0));
-        assert_eq!(t.scroll_for(&vram, 15, 0, 0, 0), (0x10, 0));
+        assert_eq!(t.scroll_for(&vram, 8, 0, 0), (0x10, 0));
+        assert_eq!(t.scroll_for(&vram, 15, 0, 0), (0x10, 0));
         // Column 1 is table entry 1, which is empty.
-        assert_eq!(t.scroll_for(&vram, 16, 0, 0, 0), (0, 0));
+        assert_eq!(t.scroll_for(&vram, 16, 0, 0), (0, 0));
     }
 
     #[test]
@@ -164,10 +168,10 @@ mod tests {
             enable: 0x4000,
             ..table_mode2()
         };
-        assert_eq!(bg2.scroll_for(&vram, 8, 0, 0, 0), (0, 0));
+        assert_eq!(bg2.scroll_for(&vram, 8, 0, 0), (0, 0));
         put(&mut vram, 0, 0x4010);
-        assert_eq!(bg2.scroll_for(&vram, 8, 0, 0, 0), (0x10, 0));
-        assert_eq!(table_mode2().scroll_for(&vram, 8, 0, 0, 0), (0, 0));
+        assert_eq!(bg2.scroll_for(&vram, 8, 0, 0), (0x10, 0));
+        assert_eq!(table_mode2().scroll_for(&vram, 8, 0, 0), (0, 0));
     }
 
     #[test]
@@ -179,29 +183,36 @@ mod tests {
             ..table_mode2()
         };
         // The slice at x = 8 reads table column (8 + 8 - 1) >> 3 = 1.
-        assert_eq!(t.scroll_for(&vram, 8, 0, 0, 0), (0x10, 0));
-        assert_eq!(t.scroll_for(&vram, 16, 0, 0, 0), (0, 0));
+        assert_eq!(t.scroll_for(&vram, 8, 0, 0), (0x10, 0));
+        assert_eq!(t.scroll_for(&vram, 16, 0, 0), (0, 0));
     }
 
     #[test]
     fn mode2_vertical_offset_comes_from_the_row_below() {
         let mut vram = blank();
         put(&mut vram, 64, 0x2005); // row 1, column 0: vertical entry
-        let t = table_mode2();
-        // Vertical row is (y + 8) >> 3: row 1 for y 0 and y 7, row 2 for y 8.
-        assert_eq!(t.scroll_for(&vram, 8, 0, 0, 0), (0, 5));
-        assert_eq!(t.scroll_for(&vram, 8, 7, 0, 0), (0, 5));
-        assert_eq!(t.scroll_for(&vram, 8, 8, 0, 0), (0, 0));
+                                    // The vertical row is (BG3VOFS + 8) >> 3. With BG3VOFS 0 or 7 it is
+                                    // row 1. There is no output-line argument: the row ignores the line.
+        assert_eq!(table_mode2().scroll_for(&vram, 8, 0, 0), (0, 5));
+        let t7 = Table {
+            vscroll: 7,
+            ..table_mode2()
+        };
+        assert_eq!(t7.scroll_for(&vram, 8, 0, 0), (0, 5));
     }
 
     #[test]
-    fn horizontal_row_follows_the_output_line() {
+    fn horizontal_row_follows_bg3_vscroll() {
         let mut vram = blank();
         put(&mut vram, 64, 0x2020); // row 1, column 0
-        let t = table_mode2();
-        // Horizontal row is y >> 3: line 7 reads row 0 (empty), line 8 reads row 1.
-        assert_eq!(t.scroll_for(&vram, 8, 7, 0, 0).0, 0);
-        assert_eq!(t.scroll_for(&vram, 8, 8, 0, 0).0, 0x20);
+                                    // The horizontal row is BG3VOFS >> 3: BG3VOFS 0 reads row 0 (empty),
+                                    // BG3VOFS 8 reads row 1.
+        assert_eq!(table_mode2().scroll_for(&vram, 8, 0, 0).0, 0);
+        let t8 = Table {
+            vscroll: 8,
+            ..table_mode2()
+        };
+        assert_eq!(t8.scroll_for(&vram, 8, 0, 0).0, 0x20);
     }
 
     #[test]
@@ -213,10 +224,64 @@ mod tests {
             vertical_in_entry: true,
             ..table_mode2()
         };
-        assert_eq!(t.scroll_for(&vram, 8, 0, 0, 0), (0, 7));
+        assert_eq!(t.scroll_for(&vram, 8, 0, 0), (0, 7));
         // Without bit 15 the same entry is a horizontal offset.
         put(&mut vram, 0, 0x2010);
-        assert_eq!(t.scroll_for(&vram, 8, 0, 0, 0), (0x10, 0));
+        assert_eq!(t.scroll_for(&vram, 8, 0, 0), (0x10, 0));
+    }
+
+    #[test]
+    fn big_cells_use_one_entry_per_sixteen_pixels() {
+        let mut vram = blank();
+        put(&mut vram, 0, 0x2010); // cell 0
+        put(&mut vram, 2, 0x2020); // cell 1
+                                   // vscroll 8: horizontal row 0, vertical row 1 (empty).
+        let t = Table {
+            big: true,
+            vscroll: 8,
+            ..table_mode2()
+        };
+        assert_eq!(t.scroll_for(&vram, 8, 0, 0), (0x10, 0));
+        assert_eq!(t.scroll_for(&vram, 16, 0, 0), (0x10, 0));
+        assert_eq!(t.scroll_for(&vram, 24, 0, 0), (0x20, 0));
+    }
+
+    #[test]
+    fn big_vertical_row_changes_at_bg3vofs_8() {
+        let mut vram = blank();
+        put(&mut vram, 64, 0x2005); // row 1, column 0
+                                    // 16-line rows: the vertical row is (BG3VOFS + 8) >> 4.
+        let t8 = Table {
+            big: true,
+            vscroll: 8,
+            ..table_mode2()
+        };
+        assert_eq!(t8.scroll_for(&vram, 8, 0, 0), (0, 5));
+        let t7 = Table {
+            big: true,
+            vscroll: 7,
+            ..table_mode2()
+        };
+        assert_eq!(t7.scroll_for(&vram, 8, 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn big_table_wraps_at_1024_pixels() {
+        let mut vram = blank();
+        // Screen 0x01: 64 cells wide. Cell 32 starts the second block at $0800.
+        put(&mut vram, 0x800, 0x2040);
+        let t = Table {
+            screen: 0x01,
+            hscroll: 512,
+            vscroll: 8,
+            big: true,
+            ..table_mode2()
+        };
+        // 16x16 cells: (512 + 7) & 0x3FF = 519, cell 32.
+        assert_eq!(t.scroll_for(&vram, 8, 0, 0), (0x40, 0));
+        // 8x8 cells: (512 + 7) & 0x1FF = 7, cell 0 (empty).
+        let small = Table { big: false, ..t };
+        assert_eq!(small.scroll_for(&vram, 8, 0, 0), (0, 0));
     }
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
