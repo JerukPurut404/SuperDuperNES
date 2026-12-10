@@ -1432,7 +1432,12 @@ Tests (Rust 569 = 562 + 7; pytest 128 = 127 + 1):
 Not verified:
 - The mode 7 plane takes the BG1 mask: it sits in layer 0's slot (`mode7_override`),
   so TMW bit 0 and the BG1 window selector clip it. One unit test; no game frame yet.
-  Whether snes9x clips the plane through its BG1 table is not yet relayed (ASSUMPTION).
+  snes9x relay (`gfx.cpp` `S9xDrawBGs` case 7; `tileimpl.h` `DrawMode7BG1_OP`
+  with `BG = 0`): the plane uses `GFX.Clip[0]`, the BG1 table. The body of
+  `DrawBackgroundMode7` (`gfx.cpp` ~L1688) was not read, so its clip loop is
+  inferred from `DrawBackground` (partial confirmation).
+- EXTBG plane (`$2133` bit 6) uses `GFX.Clip[1]` (`DrawMode7BG2_OP`, `BG = 1`).
+  Not implemented in this core.
 - Force-black from the colour window is unchanged by this commit.
 - Window timing within a line is not modelled; the line probe shows per-line
   values only.

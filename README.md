@@ -137,8 +137,10 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
 - [ ] BG3 and OBJ selector bit positions, and the WBGLOG/WOBJLOG logic fields,
   are ASSUMPTION. BG1 and BG2 selector bits match the snes9x `$2123` relay; the
   probe frame exercises window 1 only.
-- [ ] Mode 7: no BG2 EXTBG or mosaic. The plane takes the BG1 window mask
-  (unit test only; no game frame checked yet).
+- [ ] Mode 7: no BG2 EXTBG or mosaic. EXTBG draws through the BG2 clip table
+  in snes9x; direct-colour mode (`$2130` bit 0) not yet checked. The plane
+  takes the BG1 window mask, as snes9x does (relayed; one unit test, no game
+  frame).
 - [ ] PPU modes 0 and 2–6, mosaic, hi-res, interlace and offset-per-tile.
 - [ ] Sprite OAM priority rotation (`$2103` bit 7) deferred.
 - [ ] CGWSEL colour-math regions: regions confirmed by a second source;
