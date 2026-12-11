@@ -1,13 +1,13 @@
 //! Background and sprite rendering, and the framebuffer (milestones 7c, 7e, 7f).
 //!
-//! Scope: BG modes 0, 1, 3 and 4 (2bpp, 4bpp and 8bpp layers, 8x8 and 16x16
-//! tiles, per-tile flips and priority), the mode 7 plane, the BG3-on-top bit
-//! (mode 1), INIDISP brightness, forced blank, the TM and TS layer enables,
-//! direct colour (CGWSEL bit 0), and colour math (see `colour.rs`) on the
-//! backdrop, BG and sprite layers, limited to the math window. Sprites are
-//! drawn in the modes above. Modes 2 and 4 use offset-per-tile (see
-//! `offset.rs`). Modes 5 and 6 draw the backdrop, unblended, until 8d. Mosaic
-//! and hi-res are not modelled.
+//! Scope: BG modes 0-6 and the mode 7 plane. Layers are 2bpp, 4bpp or 8bpp,
+//! 8x8 or 16x16 tiles (hi-res forces 8 pixels wide), with per-tile flips and
+//! priority. Also: the BG3-on-top bit (mode 1), INIDISP brightness, forced
+//! blank, the TM and TS layer enables, direct colour (CGWSEL bit 0), colour
+//! math (see `colour.rs`) limited to the math window, and sprites. Modes 2, 4
+//! and 6 use offset-per-tile (see `offset.rs`). Modes 5 and 6 are hi-res: each
+//! logical pixel fills two output columns (see `render_line`). Mosaic and
+//! interlace are not modelled.
 //!
 //! A line is drawn when its scanline-start event fires, from register and VRAM
 //! state at that moment, so writes made partway through a line show on the next
@@ -17,7 +17,6 @@
 //! units, BGMODE bit positions, 4bpp plane order, mode 1 priority order, sprite
 //! palette base) are from memory or a single source. Each is listed as
 //! ASSUMPTION in RUST-NOTES.md until checked against a second source.
-
 use super::*;
 
 const BGMODE: u16 = 0x2105;
@@ -53,7 +52,7 @@ const ENTRY_HFLIP: u16 = 0x4000;
 const ENTRY_VFLIP: u16 = 0x8000;
 
 pub const LINE_WIDTH: usize = 256;
-/// Output columns. Each line pixel fills two of them.
+/// Output columns. Each line pixel fills two of them in modes 0-4 and 7.
 pub const FB_WIDTH: usize = 512;
 pub const FB_HEIGHT: usize = 224;
 pub const FB_BYTES: usize = FB_WIDTH * FB_HEIGHT * 2;
@@ -114,9 +113,9 @@ const ORDER_MODE0: [Step; 12] = [
     Step::Bg(3, false),
 ];
 
-/// Modes 3 and 4 front to back. BG1 at D+15/7 and BG2 at D+11/3 (gfx.cpp DO_BG,
-/// modes 2-5). With D = 32: OBJ3 48, BG1 hi 47, OBJ2 44, BG2 hi 43, OBJ1 40,
-/// BG1 lo 39, OBJ0 36, BG2 lo 35. ASSUMPTION: derived from DO_BG, one source.
+/// Modes 3, 4, 5 and 6 front to back. BG1 at D+15/7 and BG2 at D+11/3 (gfx.cpp
+/// DO_BG, modes 2-5). With D = 32: OBJ3 48, BG1 hi 47, OBJ2 44, BG2 hi 43, OBJ1
+/// 40, BG1 lo 39, OBJ0 36, BG2 lo 35. ASSUMPTION: derived from DO_BG, one source.
 const ORDER_MODE34: [Step; 8] = [
     Step::Obj(3),
     Step::Bg(0, true),
@@ -154,15 +153,17 @@ struct Layer {
     screen: u8,
     /// Character data base, in bytes.
     char_base: usize,
-    /// False for 8x8 tiles, true for 16x16.
+    /// False for 8x8 tiles, true for 16x16 (height only in hi-res).
     big_tiles: bool,
+    /// Hi-res (modes 5 and 6): tiles are 8 pixels wide whatever BGMODE says.
+    hires: bool,
     hscroll: u16,
     vscroll: u16,
     /// First CGRAM index of this layer's colour block (mode 0 gives each BG one).
     cgram_base: u8,
     /// 8bpp layer drawn as direct colour (CGWSEL bit 0).
     direct: bool,
-    /// Offset-per-tile source (modes 2 and 4): BG3 supplies the scroll.
+    /// Offset-per-tile source (modes 2, 4 and 6): BG3 supplies the scroll.
     offset: Option<offset::Table>,
 }
 
@@ -184,6 +185,13 @@ impl Layer {
         }
     }
 
+    /// Tile width and height in pixels. Hi-res forces an 8-pixel width (snes9x
+    /// DO_BG, `hires` sets TileSizeH to 8); the height follows BGMODE.
+    fn tile_dims(&self) -> (usize, usize) {
+        let side = if self.big_tiles { 16 } else { 8 };
+        (if self.hires { 8 } else { side }, side)
+    }
+
     /// Colour index (palette already applied) and tile priority, or None when
     /// the pixel is transparent. `hscroll` and `vscroll` are this pixel's scroll.
     fn sample_with(
@@ -194,39 +202,33 @@ impl Layer {
         hscroll: u16,
         vscroll: u16,
     ) -> Option<(Colour, bool)> {
-        let tile_size = if self.big_tiles { 16 } else { 8 };
+        let (tile_w, tile_h) = self.tile_dims();
         // Bit 0 of the size makes the map 64 tiles wide; bit 1 makes it 64
         // tall. ASSUMPTION.
         let maps_x = if (self.screen & 0x01) != 0 { 2 } else { 1 };
         let maps_y = if (self.screen & 0x02) != 0 { 2 } else { 1 };
-        let px = (x + usize::from(hscroll)) % (maps_x * 32 * tile_size);
-        let py = (y + BG_LINE_OFFSET + usize::from(vscroll)) % (maps_y * 32 * tile_size);
-
-        let tile_x = px / tile_size;
-        let tile_y = py / tile_size;
+        let px = (x + usize::from(hscroll)) % (maps_x * 32 * tile_w);
+        let py = (y + BG_LINE_OFFSET + usize::from(vscroll)) % (maps_y * 32 * tile_h);
+        let tile_x = px / tile_w;
+        let tile_y = py / tile_h;
         // Each 32x32 screen is 0x800 bytes. The screen to the right follows at
         // +0x800, the screen below at +0x1000.
         let map_base =
             (usize::from(self.screen & 0xFC) << 9) + ((tile_y / 32) * maps_x + tile_x / 32) * 0x800;
         let entry = vram_word(vram, map_base + (tile_y % 32) * 64 + (tile_x % 32) * 2);
-
-        let mut fx = px % tile_size;
-        let mut fy = py % tile_size;
+        let mut fx = px % tile_w;
+        let mut fy = py % tile_h;
         if (entry & ENTRY_HFLIP) != 0 {
-            fx = tile_size - 1 - fx;
+            fx = tile_w - 1 - fx;
         }
         if (entry & ENTRY_VFLIP) != 0 {
-            fy = tile_size - 1 - fy;
+            fy = tile_h - 1 - fy;
         }
-        let mut tile = usize::from(entry & 0x03FF);
-        if self.big_tiles {
-            // A 16x16 tile is four 8x8 tiles: +0 top left, +1 top right,
-            // +16 bottom left, +17 bottom right.
-            tile = (tile + (fy / 8) * 16 + fx / 8) & 0x03FF;
-            fx %= 8;
-            fy %= 8;
-        }
-
+        // A 16-pixel side is four 8x8 tiles: +1 to the right, +16 below. For
+        // 8x8 tiles fx / 8 and fy / 8 are 0 and this changes nothing.
+        let tile = (usize::from(entry & 0x03FF) + (fy / 8) * 16 + fx / 8) & 0x03FF;
+        fx %= 8;
+        fy %= 8;
         let index = match self.bpp {
             2 => sample_2bpp(vram, self.char_base, tile, fx, fy),
             4 => sample_4bpp(vram, self.char_base, tile, fx, fy),
@@ -275,6 +277,93 @@ enum Source {
     Backdrop,
     Bg(usize),
     Obj(u8),
+}
+
+/// One logical pixel after layer selection, before colour math.
+#[derive(Clone, Copy)]
+struct Resolved {
+    /// The main layer (the backdrop when none is opaque).
+    source: Source,
+    /// Its colour word, before the colour window's force-black.
+    word: u16,
+    /// The colour window clips this pixel to black before math.
+    forced_black: bool,
+    /// Inside the colour math window.
+    in_window: bool,
+    /// A subscreen layer pixel is here and CGWSEL bit 1 is set (the depth flag).
+    sub_layer: bool,
+    /// Subscreen colour: the layer's colour, or the backdrop when none.
+    sub_word: u16,
+}
+
+impl Resolved {
+    const EMPTY: Resolved = Resolved {
+        source: Source::Backdrop,
+        word: 0,
+        forced_black: false,
+        in_window: false,
+        sub_layer: false,
+        sub_word: 0,
+    };
+}
+
+/// Line-wide colour settings, read once per line.
+#[derive(Clone, Copy)]
+struct MathSettings {
+    cgwsel: u8,
+    cgadsub: u8,
+    /// COLDATA fixed colour: the subscreen operand when no layer pixel is there.
+    fixed: u16,
+    /// CGWSEL bit 1: subscreen layers are used for colour math.
+    sub_layers: bool,
+}
+
+impl MathSettings {
+    fn subtract(self) -> bool {
+        (self.cgadsub & colour::SUBTRACT) != 0
+    }
+
+    /// Whether colour math applies to this pixel's main source.
+    fn math_on(self, px: &Resolved) -> bool {
+        colour::math_allowed(self.cgwsel, px.in_window)
+            && math_enabled_for_source(self.cgadsub, px.source)
+    }
+
+    /// Output column 2N+1: main pixel N, mathed with subscreen pixel N.
+    fn odd(self, px: &Resolved) -> u16 {
+        let main = if px.forced_black { 0 } else { px.word };
+        if !self.math_on(px) {
+            return main;
+        }
+        let operand = if px.sub_layer {
+            px.sub_word
+        } else {
+            self.fixed
+        };
+        colour::combine(
+            main,
+            operand,
+            self.subtract(),
+            colour::half_applies(self.cgadsub, self.sub_layers, px.sub_layer, px.forced_black),
+        )
+    }
+
+    /// Output column 2N+2 (and column 0 for N = 0). `sub_next` is subscreen
+    /// pixel N+1 and is the main operand. The depth flag, clip state and
+    /// unclipped colour come from main pixel N.
+    fn even(self, px: &Resolved, sub_next: u16) -> u16 {
+        let sub = if px.forced_black { 0 } else { sub_next };
+        if !self.math_on(px) {
+            return sub;
+        }
+        let operand = if px.sub_layer { px.word } else { self.fixed };
+        colour::combine(
+            sub,
+            operand,
+            self.subtract(),
+            colour::half_applies(self.cgadsub, self.sub_layers, px.sub_layer, px.forced_black),
+        )
+    }
 }
 
 /// Word at a VRAM byte address. Wraps at 64 KB.
@@ -369,17 +458,11 @@ fn mode7_override(
     }
 }
 
+/// Writes one output column (little-endian BGR555).
 fn put_pixel(fb: &mut [u8], x: usize, word: u16) {
     let [low, high] = word.to_le_bytes();
     fb[x * 2] = low;
     fb[x * 2 + 1] = high;
-}
-
-fn fill_row(fb: &mut [u8], word: u16) {
-    for x in 0..LINE_WIDTH {
-        put_pixel(fb, 2 * x, word);
-        put_pixel(fb, 2 * x + 1, word);
-    }
 }
 
 /// The front-most opaque pixel among the layers enabled in `mask`, as
@@ -465,8 +548,8 @@ fn obj_line_pixels(
 }
 
 impl Ppu {
-    /// The framebuffer: FB_WIDTH x FB_HEIGHT output columns (256-wide lines are doubled), one little-endian BGR555
-    /// word each. Not part of the save state.
+    /// The framebuffer: FB_WIDTH x FB_HEIGHT output columns, one little-endian
+    /// BGR555 word each. Not part of the save state.
     pub fn framebuffer(&self) -> &[u8] {
         &self.fb
     }
@@ -481,7 +564,14 @@ impl Ppu {
         }
     }
 
-    /// Draws one visible line into its framebuffer row.
+    /// Draws one visible line into its framebuffer row. Modes 0-4 and 7 fill
+    /// both output columns of each logical pixel N with the same value.
+    /// Modes 5 and 6 pair the columns as relayed from snes9x
+    /// (tileimpl-h2x1.cpp L15-21): column 2N+1 is main pixel N mathed with
+    /// subscreen pixel N; column 2N+2 is subscreen pixel N+1 mathed with main
+    /// pixel N; column 0 is subscreen pixel 0 mathed with main pixel 0; column
+    /// 511 is main pixel 255 alone. ASSUMPTION until checked: relay Q9
+    /// (subscreen storage in the sub pass) is pending.
     pub fn render_line(&mut self, line: usize) {
         debug_assert!(line < FB_HEIGHT, "line {line} is off screen");
         let inidisp = self.reg(INIDISP);
@@ -513,6 +603,8 @@ impl Ppu {
         let fixed = self.fixed_colour;
         let backdrop = cgram_word(&self.cgram, 0);
         let mode = bgmode & 0x07;
+        let hires = matches!(mode, 5 | 6);
+        let sub_layers = colour::subscreen_layers_on(cgwsel);
         let direct = colour::direct_colour_on(cgwsel);
         let layers = self.bg_layers(mode);
         // Mode 7: this line's plane pixels, from the mode 7 registers.
@@ -524,12 +616,11 @@ impl Ppu {
         let order: &[Step] = match mode {
             7 => &ORDER_MODE7,
             0 => &ORDER_MODE0,
-            2..=4 => &ORDER_MODE34,
+            2..=6 => &ORDER_MODE34,
             // BG3 in front is mode 1 only: snes9x sets BG3Priority for $2105 & 0x0F == 0x09.
             1 if (bgmode & BGMODE_BG3_TOP) != 0 => &ORDER_BG3_TOP,
             _ => &ORDER_NORMAL,
         };
-
         // All reads of `self` happen above. The fields borrowed below are
         // disjoint, so the compiler lets them coexist.
         let vram = self.vram.as_slice();
@@ -542,20 +633,21 @@ impl Ppu {
         let cgram = &self.cgram;
         let row = line * FB_WIDTH * 2;
         let fb = &mut self.fb[row..row + FB_WIDTH * 2];
-
         if (inidisp & 0x80) != 0 {
             fb.fill(0);
             return;
         }
-        if !matches!(mode, 0 | 1 | 2 | 3 | 4 | 7) {
-            fill_row(fb, scaled(backdrop, brightness));
-            return;
-        }
-
         let obj = obj_line_pixels(oam, vram, obsel, line, &listed);
-
-        let sub_layers = colour::subscreen_layers_on(cgwsel);
-        for (x, &obj_pixel) in obj.iter().enumerate() {
+        let settings = MathSettings {
+            cgwsel,
+            cgadsub,
+            fixed,
+            sub_layers,
+        };
+        // Pass 1: resolve every logical pixel. Pass 2 writes output columns,
+        // because a hi-res even column needs its right-hand neighbour.
+        let mut line_px = [Resolved::EMPTY; LINE_WIDTH];
+        for (x, slot) in line_px.iter_mut().enumerate() {
             let raw = layers.map(|layer| layer.and_then(|l| l.sample_offset(vram, x, line)));
             let raw = mode7_override(raw, plane.as_ref(), x, direct);
             let in_window = colour::in_math_window(x, window, wobjsel, wobjlog);
@@ -564,51 +656,56 @@ impl Ppu {
             let clipped = colour::clipped_layers(x, &windows);
             let main_allowed = main_mask & !(clipped & tmw);
             let sub_allowed = sub_mask & !(clipped & tsw);
-            let main = front_pixel(&raw, obj_pixel, order, main_allowed);
-            let sub = if sub_layers {
-                front_pixel(&raw, obj_pixel, order, sub_allowed)
-            } else {
-                None
-            };
-
-            // Main pixel: the layer's colour, or the backdrop when nothing is
-            // opaque. Force-black zeroes it before math.
-            let (source, main_word) = match main {
+            let (source, word) = match front_pixel(&raw, obj[x], order, main_allowed) {
                 Some((source, pixel_colour)) => (source, colour_word(cgram, pixel_colour)),
                 None => (Source::Backdrop, backdrop),
             };
-            let forced_black = colour::force_black(cgwsel, in_window);
-            let main_word = if forced_black { 0 } else { main_word };
-
-            // Subscreen pixel: a layer's colour, or the fixed colour (COLDATA).
-            let sub_word = match sub {
-                Some((_, pixel_colour)) => colour_word(cgram, pixel_colour),
-                None => fixed,
-            };
-
-            let math =
-                colour::math_allowed(cgwsel, in_window) && math_enabled_for_source(cgadsub, source);
-            let word = if math {
-                colour::combine(
-                    main_word,
-                    sub_word,
-                    (cgadsub & colour::SUBTRACT) != 0,
-                    colour::half_applies(cgadsub, sub_layers, sub.is_some(), forced_black),
-                )
+            // Hi-res always draws the subscreen: its even columns show it even
+            // when CGWSEL bit 1 keeps it out of colour math.
+            let sub = if sub_layers || hires {
+                front_pixel(&raw, obj[x], order, sub_allowed)
             } else {
-                main_word
+                None
             };
-            let out = scaled(word, brightness);
-            put_pixel(fb, 2 * x, out);
+            *slot = Resolved {
+                source,
+                word,
+                forced_black: colour::force_black(cgwsel, in_window),
+                in_window,
+                sub_layer: sub_layers && sub.is_some(),
+                sub_word: match sub {
+                    Some((_, pixel_colour)) => colour_word(cgram, pixel_colour),
+                    None => backdrop,
+                },
+            };
+        }
+        for (x, px) in line_px.iter().enumerate() {
+            let out = scaled(settings.odd(px), brightness);
             put_pixel(fb, 2 * x + 1, out);
+            if !hires {
+                put_pixel(fb, 2 * x, out);
+            }
+        }
+        if hires {
+            // Column 0 pairs subscreen pixel 0 with main pixel 0.
+            put_pixel(
+                fb,
+                0,
+                scaled(settings.even(&line_px[0], line_px[0].sub_word), brightness),
+            );
+            // Column 2N+2 pairs subscreen pixel N+1 with main pixel N.
+            for (x, pair) in line_px.windows(2).enumerate() {
+                let out = scaled(settings.even(&pair[0], pair[1].sub_word), brightness);
+                put_pixel(fb, 2 * x + 2, out);
+            }
         }
     }
 
     /// Background layers for `mode`, BG1 to BG4. Mode 0: four 2bpp layers, each
     /// with its own 32-colour CGRAM block (snes9x DO_BG palettes 0, 32, 64, 96).
     /// Mode 1: BG1 and BG2 4bpp, BG3 2bpp. Modes 3 and 4: BG1 8bpp, then BG2 4bpp
-    /// (mode 3) or 2bpp (mode 4). Other modes draw no layers here; mode 7 supplies
-    /// its own plane.
+    /// (mode 3) or 2bpp (mode 4). Mode 5: BG1 4bpp, BG2 2bpp. Mode 6: BG1 4bpp
+    /// with offset-per-tile. Mode 7 supplies its own plane.
     fn bg_layers(&self, mode: u8) -> [Option<Layer>; 4] {
         let bgmode = self.reg(BGMODE);
         let nba12 = self.reg(BG12NBA);
@@ -633,20 +730,22 @@ impl Ppu {
             BGMODE_BG4_BIG,
         ];
         let direct = colour::direct_colour_on(self.reg(colour::CGWSEL));
+        let hires = matches!(mode, 5 | 6);
         let layer = |n: usize, bpp: u8, cgram_base: u8| Layer {
             bpp,
             screen: screens[n],
             char_base: chars[n],
             big_tiles: (bgmode & big[n]) != 0,
+            hires,
             hscroll: scroll[2 * n],
             vscroll: scroll[2 * n + 1],
             cgram_base,
             direct: bpp == 8 && direct,
             offset: None,
         };
-        // Offset-per-tile (snes9x DO_BG offset flag): modes 2 and 4 set it for
-        // BG1 and BG2, reading BG3 as the table. The vertical row is 8 lines
-        // lower in mode 2 (voffoff), and the same row in mode 4.
+        // Offset-per-tile (snes9x DO_BG offset flag): modes 2, 4 and 6 set it
+        // for BG1 and BG2, reading BG3 as the table. The vertical row is 8 lines
+        // lower in mode 2 and 6 (voffoff), and the same row in mode 4.
         let opt = |n: usize, bpp: u8, row_delta: usize| {
             let mut l = layer(n, bpp, 0);
             l.offset = Some(offset::Table {
@@ -676,6 +775,8 @@ impl Ppu {
             2 => [Some(opt(0, 4, 8)), Some(opt(1, 4, 8)), None, None],
             3 => [Some(layer(0, 8, 0)), Some(layer(1, 4, 0)), None, None],
             4 => [Some(opt(0, 8, 0)), Some(opt(1, 2, 0)), None, None],
+            5 => [Some(layer(0, 4, 0)), Some(layer(1, 2, 0)), None, None],
+            6 => [Some(opt(0, 4, 8)), None, None, None],
             _ => [None; 4],
         }
     }
@@ -775,15 +876,12 @@ mod tests {
         poke_words(&mut p, 0x0800, &[0x0401]);
         poke_words(&mut p, 0x2000 + 32, &solid_4bpp(1));
         poke_words(&mut p, 0x6000 + 32, &solid_4bpp(1));
-
         p.write(MAIN_SCREEN_ENABLE, 0x01);
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x001F);
-
         p.write(MAIN_SCREEN_ENABLE, 0x02);
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x03E0);
-
         p.write(MAIN_SCREEN_ENABLE, 0x00);
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x7C00);
@@ -829,18 +927,15 @@ mod tests {
         top_row[0] = 0xFFFF;
         top_row[8] = 0xFFFF;
         poke_words(&mut p, 0x2000 + 32, &top_row);
-
         // Plain entry 0: stripes on the left.
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x03E0);
         assert_eq!(pixel(&p, 7, 0), 0x7C00);
-
         // Horizontal flip moves the stripes to the right.
         poke_words(&mut p, 0x0000, &[0x4000]);
         p.render_line(1);
         assert_eq!(pixel(&p, 0, 1), 0x7C00);
         assert_eq!(pixel(&p, 7, 1), 0x03E0);
-
         // Output row r reads BG line r + 1 (BG_LINE_OFFSET). VOFS 1023 is -1 in
         // 10 bits, so output row r reads tile row r, as this test was written.
         p.write(0x210E, 0xFF); // BG1VOFS low
@@ -890,11 +985,9 @@ mod tests {
         p.write(BG34NBA, 0x02);
         poke_words(&mut p, 0x0800, &[0x2001 | (1 << 10)]);
         poke_words(&mut p, 0x4000 + 16, &[0x00FFu16; 8]);
-
         p.write(MAIN_SCREEN_ENABLE, 0x03);
         p.render_line(0);
         assert_eq!(pixel(&p, 0, 0), 0x001F);
-
         p.write(MAIN_SCREEN_ENABLE, 0x07);
         p.render_line(0);
         // High-priority BG3 is in front of high-priority BG1.
@@ -1014,7 +1107,6 @@ mod tests {
         p.write(VMADDL, 0x00);
         p.write(VMDATAL, 0xAB);
         assert_eq!(p.vram()[0], 0xAB);
-
         // Leaving forced blank outside V-blank closes the window.
         p.write(INIDISP, 0x0F);
         p.write(VMDATAL, 0xCD);
@@ -1024,7 +1116,6 @@ mod tests {
         p.write(OAMDATA, 0x22);
         assert_eq!(p.oam()[0], 0x00);
         assert_eq!(p.oam()[1], 0x00);
-
         // V-blank reopens the window.
         p.set_in_vblank(true);
         p.write(OAMADDL, 0x00);
@@ -1279,6 +1370,7 @@ mod tests {
         p.render_line(0);
         assert_eq!(pixel(&p, 10, 0), 0);
     }
+
     #[test]
     fn range_flag_is_set_by_a_33rd_sprite_and_cleared_when_vblank_ends() {
         // Power-on OAM is all zero, so all 128 sprites sit at Y=0 and cover line 0.
@@ -1354,6 +1446,7 @@ mod bg_line_offset_tests {
             screen: 0x00,
             char_base: CHAR_BASE,
             big_tiles: false,
+            hires: false,
             hscroll: 0,
             vscroll,
             cgram_base: 0,
@@ -1757,7 +1850,6 @@ mod mode34_render_tests {
         direct_on.render_line(0);
         // Plane index 5 with palette 0: red 20.
         assert_eq!(pixel(&direct_on, 0, 0), 20);
-
         let mut direct_off = mode7_scene(0x00);
         set_colour(&mut direct_off, 5, 0x001F);
         direct_off.render_line(0);
@@ -1831,5 +1923,150 @@ mod framebuffer_width_tests {
             assert_eq!(out_pixel(&p, 2 * x, 0), 0x001F, "column {}", 2 * x);
             assert_eq!(out_pixel(&p, 2 * x + 1, 0), 0x001F, "column {}", 2 * x + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod hires_render_tests {
+    use super::*;
+
+    fn set_colour(p: &mut Ppu, index: u8, colour: u16) {
+        p.write(CGADD, index);
+        p.write(CGDATA, colour as u8);
+        p.write(CGDATA, (colour >> 8) as u8);
+    }
+
+    fn poke_words(p: &mut Ppu, byte_addr: usize, words: &[u16]) {
+        for (i, word) in words.iter().enumerate() {
+            let at = byte_addr + i * 2;
+            p.vram.bytes_mut()[at..at + 2].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    /// Output column `c` of row `y`, as a BGR555 word.
+    fn column(p: &Ppu, c: usize, y: usize) -> u16 {
+        let i = (y * FB_WIDTH + c) * 2;
+        u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
+    }
+
+    /// Tile 1 of BG1 at $2020 (4bpp), colour index 1 on every pixel.
+    fn bg1_solid_tile(p: &mut Ppu) {
+        let mut words = [0u16; 16];
+        for word in &mut words[..8] {
+            *word = 0x00FF;
+        }
+        poke_words(p, 0x2000 + 32, &words);
+    }
+
+    /// Hi-res scene at full brightness: backdrop 0x7C00, BG1 colour 1 = 0x001F.
+    fn hires_scene(bgmode: u8) -> Ppu {
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x0F);
+        p.write(BGMODE, bgmode);
+        p.write(BG12NBA, 0x01); // BG1 characters at $2000
+        set_colour(&mut p, 0, 0x7C00);
+        set_colour(&mut p, 1, 0x001F);
+        bg1_solid_tile(&mut p);
+        p
+    }
+
+    #[test]
+    fn hires_even_columns_show_the_backdrop_without_subscreen_layers() {
+        let mut p = hires_scene(0x05);
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        poke_words(&mut p, 0x0000, &[0x0001]); // entry 0: tile 1
+        p.render_line(0);
+        // Odd columns carry the main pixels; even columns carry the subscreen,
+        // which is the backdrop when TS is clear.
+        assert_eq!(column(&p, 0, 0), 0x7C00); // edge: subscreen pixel 0
+        assert_eq!(column(&p, 1, 0), 0x001F); // main 0
+        assert_eq!(column(&p, 2, 0), 0x7C00); // subscreen 1
+        assert_eq!(column(&p, 15, 0), 0x001F); // main 7
+        assert_eq!(column(&p, 16, 0), 0x7C00); // subscreen 8
+        assert_eq!(column(&p, 17, 0), 0x7C00); // main 8 is transparent
+    }
+
+    #[test]
+    fn hires_even_columns_show_the_subscreen_layer() {
+        let mut p = hires_scene(0x05);
+        p.write(MAIN_SCREEN_ENABLE, 0x00);
+        p.write(SUB_SCREEN_ENABLE, 0x01); // BG1 on the subscreen
+        p.write(colour::CGWSEL, 0x02); // subscreen layers on
+        poke_words(&mut p, 0x0000, &[0x0001]);
+        p.render_line(0);
+        assert_eq!(column(&p, 1, 0), 0x7C00); // main: backdrop
+        assert_eq!(column(&p, 0, 0), 0x001F); // edge: subscreen pixel 0
+        assert_eq!(column(&p, 2, 0), 0x001F); // subscreen pixel 1
+        assert_eq!(column(&p, 14, 0), 0x001F); // subscreen pixel 7
+        assert_eq!(column(&p, 16, 0), 0x7C00); // subscreen pixel 8 is transparent
+    }
+
+    #[test]
+    fn hires_last_column_is_main_pixel_255_alone() {
+        let mut p = hires_scene(0x05);
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        // Thirty-two tile-1 entries cover all 256 logical pixels.
+        poke_words(&mut p, 0x0000, &[0x0001; 32]);
+        p.render_line(0);
+        assert_eq!(column(&p, 511, 0), 0x001F); // main 255
+        assert_eq!(column(&p, 510, 0), 0x7C00); // subscreen 255 (backdrop)
+        assert_eq!(column(&p, 509, 0), 0x001F); // main 254
+    }
+
+    #[test]
+    fn hires_tiles_are_eight_pixels_wide_even_with_16_pixel_tiles() {
+        let mut p = hires_scene(0x15); // mode 5, BG1 uses 16-pixel tiles
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        // Entries 0 and 1 are tile 1. At 8 pixels wide, main 8 reads entry 1.
+        // At 16 pixels wide it would read sub-tile 2, which is empty.
+        poke_words(&mut p, 0x0000, &[0x0001, 0x0001]);
+        p.render_line(0);
+        assert_eq!(column(&p, 15, 0), 0x001F); // main 7
+        assert_eq!(column(&p, 17, 0), 0x001F); // main 8
+    }
+
+    #[test]
+    fn hires_odd_columns_math_the_main_pixel_with_the_subscreen_pixel_at_its_index() {
+        let mut p = hires_scene(0x05);
+        set_colour(&mut p, 1, 0x0005); // BG1 index 1
+        set_colour(&mut p, 2, 0x0003); // BG2 index 2
+        p.write(BG12NBA, 0x31); // BG1 at $2000, BG2 at $6000
+        p.write(BG2SC, 0x04); // BG2 map at $0800
+                              // BG2 tile 1 (2bpp, 16 bytes at $6010): index 2 on every pixel.
+        poke_words(&mut p, 0x6010, &[0xFF00; 8]);
+        poke_words(&mut p, 0x0000, &[0x0001]);
+        poke_words(&mut p, 0x0800, &[0x0001]);
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        p.write(SUB_SCREEN_ENABLE, 0x02); // BG2 on the subscreen
+        p.write(colour::CGWSEL, 0x02); // subscreen layers on, math always
+        p.write(colour::CGADSUB, 0x81); // subtract on BG1
+        p.render_line(0);
+        assert_eq!(column(&p, 1, 0), 0x0002); // main 0 (5) - subscreen 0 (3)
+        assert_eq!(column(&p, 3, 0), 0x0002); // main 1 - subscreen 1
+    }
+
+    #[test]
+    fn mode6_has_no_bg2() {
+        let mut p = hires_scene(0x06);
+        p.write(BG2SC, 0x04);
+        p.write(BG3SC, 0x08);
+        set_colour(&mut p, 2, 0x03E0);
+        // BG2 tile 1 (2bpp) at $0010 would be green if BG2 were drawn.
+        poke_words(&mut p, 0x0010, &[0xFF00; 8]);
+        poke_words(&mut p, 0x0800, &[0x0001]);
+        p.write(MAIN_SCREEN_ENABLE, 0x02);
+        p.render_line(0);
+        assert_eq!(column(&p, 1, 0), 0x7C00);
+    }
+
+    #[test]
+    fn mode6_draws_bg1_in_hires_columns() {
+        let mut p = hires_scene(0x06);
+        p.write(BG3SC, 0x08); // offset table map at $1000, all zero
+        p.write(MAIN_SCREEN_ENABLE, 0x01);
+        poke_words(&mut p, 0x0000, &[0x0001]);
+        p.render_line(0);
+        assert_eq!(column(&p, 1, 0), 0x001F);
+        assert_eq!(column(&p, 3, 0), 0x001F);
     }
 }
