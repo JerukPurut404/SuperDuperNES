@@ -52,7 +52,9 @@ const ENTRY_PRIORITY: u16 = 0x2000;
 const ENTRY_HFLIP: u16 = 0x4000;
 const ENTRY_VFLIP: u16 = 0x8000;
 
-pub const FB_WIDTH: usize = 256;
+pub const LINE_WIDTH: usize = 256;
+/// Output columns. Each line pixel fills two of them.
+pub const FB_WIDTH: usize = 512;
 pub const FB_HEIGHT: usize = 224;
 pub const FB_BYTES: usize = FB_WIDTH * FB_HEIGHT * 2;
 
@@ -343,7 +345,7 @@ fn scaled(colour: u16, brightness: u8) -> u16 {
 /// (CGWSEL bit 0), the plane index is a direct colour with palette 0.
 fn mode7_override(
     raw: [Option<(Colour, bool)>; 4],
-    plane: Option<&[Option<u8>; FB_WIDTH]>,
+    plane: Option<&[Option<u8>; LINE_WIDTH]>,
     x: usize,
     direct: bool,
 ) -> [Option<(Colour, bool)>; 4] {
@@ -374,8 +376,9 @@ fn put_pixel(fb: &mut [u8], x: usize, word: u16) {
 }
 
 fn fill_row(fb: &mut [u8], word: u16) {
-    for x in 0..FB_WIDTH {
-        put_pixel(fb, x, word);
+    for x in 0..LINE_WIDTH {
+        put_pixel(fb, 2 * x, word);
+        put_pixel(fb, 2 * x + 1, word);
     }
 }
 
@@ -428,8 +431,8 @@ fn obj_line_pixels(
     obsel: u8,
     line: usize,
     listed: &sprites::LineSprites,
-) -> [Option<ObjPixel>; FB_WIDTH] {
-    let mut out = [None; FB_WIDTH];
+) -> [Option<ObjPixel>; LINE_WIDTH] {
+    let mut out = [None; LINE_WIDTH];
     let select = sprites::size_select(obsel);
     for &entry in &listed.indices[..listed.count] {
         let sprite = sprites::decode(oam, usize::from(entry));
@@ -440,7 +443,7 @@ fn obj_line_pixels(
             let Ok(x) = usize::try_from(i32::from(sprite.x) + col as i32) else {
                 continue;
             };
-            if x >= FB_WIDTH || out[x].is_some() {
+            if x >= LINE_WIDTH || out[x].is_some() {
                 continue;
             }
             let (part_x, part_y, fx, fy) =
@@ -462,7 +465,7 @@ fn obj_line_pixels(
 }
 
 impl Ppu {
-    /// The framebuffer: FB_WIDTH x FB_HEIGHT pixels, one little-endian BGR555
+    /// The framebuffer: FB_WIDTH x FB_HEIGHT output columns (256-wide lines are doubled), one little-endian BGR555
     /// word each. Not part of the save state.
     pub fn framebuffer(&self) -> &[u8] {
         &self.fb
@@ -595,7 +598,9 @@ impl Ppu {
             } else {
                 main_word
             };
-            put_pixel(fb, x, scaled(word, brightness));
+            let out = scaled(word, brightness);
+            put_pixel(fb, 2 * x, out);
+            put_pixel(fb, 2 * x + 1, out);
         }
     }
 
@@ -742,7 +747,7 @@ mod tests {
     }
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
-        let i = (y * FB_WIDTH + x) * 2;
+        let i = (y * FB_WIDTH + 2 * x) * 2;
         u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
     }
 
@@ -1415,7 +1420,7 @@ mod mode7_render_tests {
     }
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
-        let i = (y * FB_WIDTH + x) * 2;
+        let i = (y * FB_WIDTH + 2 * x) * 2;
         u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
     }
 
@@ -1505,7 +1510,7 @@ mod window_mask_render_tests {
     }
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
-        let i = (y * FB_WIDTH + x) * 2;
+        let i = (y * FB_WIDTH + 2 * x) * 2;
         u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
     }
 
@@ -1580,7 +1585,7 @@ mod mode0_render_tests {
     }
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
-        let i = (y * FB_WIDTH + x) * 2;
+        let i = (y * FB_WIDTH + 2 * x) * 2;
         u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
     }
 
@@ -1677,7 +1682,7 @@ mod mode34_render_tests {
     }
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
-        let i = (y * FB_WIDTH + x) * 2;
+        let i = (y * FB_WIDTH + 2 * x) * 2;
         u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
     }
 
@@ -1796,5 +1801,35 @@ mod brightness_rounding_tests {
         // Green and blue channels use the same rounding.
         assert_eq!(scaled(0x0020, 8), 0x0020);
         assert_eq!(scaled(0x0400, 8), 0x0400);
+    }
+}
+
+#[cfg(test)]
+mod framebuffer_width_tests {
+    use super::*;
+
+    fn out_pixel(p: &Ppu, column: usize, y: usize) -> u16 {
+        let i = (y * FB_WIDTH + column) * 2;
+        u16::from(p.fb[i]) | (u16::from(p.fb[i + 1]) << 8)
+    }
+
+    #[test]
+    fn output_rows_hold_512_columns_of_bgr555() {
+        let p = Ppu::default();
+        assert_eq!(p.framebuffer().len(), FB_WIDTH * FB_HEIGHT * 2);
+    }
+
+    #[test]
+    fn every_256_wide_pixel_fills_two_output_columns() {
+        let mut p = Ppu::default();
+        p.write(INIDISP, 0x0F);
+        p.write(CGADD, 0);
+        p.write(CGDATA, 0x1F);
+        p.write(CGDATA, 0x00);
+        p.render_line(0);
+        for x in 0..LINE_WIDTH {
+            assert_eq!(out_pixel(&p, 2 * x, 0), 0x001F, "column {}", 2 * x);
+            assert_eq!(out_pixel(&p, 2 * x + 1, 0), 0x001F, "column {}", 2 * x + 1);
+        }
     }
 }

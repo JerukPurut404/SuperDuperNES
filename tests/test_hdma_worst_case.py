@@ -95,7 +95,7 @@ def frame_line_clock(frame: int, line: int) -> int:
 
 
 def screen(m: Machine) -> np.ndarray:
-    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(VISIBLE_LINES, 256)
+    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(VISIBLE_LINES, 512)[:, ::2]
 
 
 def assert_frame(m: Machine, bright_on_even: bool) -> None:

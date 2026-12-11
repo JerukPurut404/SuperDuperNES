@@ -4,7 +4,7 @@ import numpy as np
 
 from sdnes import Machine
 
-FB_BYTES = 256 * 224 * 2
+FB_BYTES = 512 * 224 * 2
 LINE_CLOCKS = 1364
 FRAME_CLOCKS = 262 * LINE_CLOCKS  # 357,368 master clocks
 VBLANK_LINE = 225
@@ -24,7 +24,7 @@ def run_frame(m: Machine) -> None:
 
 def screen(m: Machine) -> np.ndarray:
     """The last frame as 224 rows of 256 BGR555 words."""
-    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 256)
+    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 512)[:, ::2]
 
 
 def set_backdrop_red(m: Machine) -> None:
@@ -33,7 +33,7 @@ def set_backdrop_red(m: Machine) -> None:
     m.write(0x2122, 0x00)  # high byte: green 0, blue 0
 
 
-def test_framebuffer_is_256_by_224_bgr555_words():
+def test_framebuffer_is_512_by_224_bgr555_words():
     m = Machine(make_rom())
     assert len(m.get_framebuffer()) == FB_BYTES
 
@@ -95,3 +95,24 @@ def test_vram_writes_are_refused_while_the_screen_is_drawing():
     m.write(0x2117, 0x00)
     m.write(0x2118, 0xAA)
     assert m.vram()[0] == 0xAA
+
+def full_screen(m: Machine) -> np.ndarray:
+    """The last frame as 224 rows of 512 output columns."""
+    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 512)
+
+
+
+def test_256_wide_pixels_are_doubled_in_the_output():
+    m = Machine(make_rom())
+    m.start_video()
+    set_backdrop_red(m)
+    m.write(0x2100, 0x0F)
+    run_frame(m)
+    full = full_screen(m)
+    assert (full[:, 0::2] == full[:, 1::2]).all()
+    assert (full == 0x001F).all()
+
+
+
+def test_fb_size_is_512_by_224():
+    assert Machine().fb_size() == (512, 224)

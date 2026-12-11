@@ -98,7 +98,8 @@ pub struct Ppu {
     /// Sub-screen backdrop colour from COLDATA, BGR555. Each write changes only
     /// the channels it selects, so this is state, not the last value written.
     fixed_colour: u16,
-    /// 256x224 framebuffer, one little-endian BGR555 word per pixel.
+    /// 512x224 framebuffer, one little-endian BGR555 word per output column.
+    /// 256-wide lines are pixel-doubled.
     /// Not saved: it is redrawn every line, and would add 112 KB per state.
     fb: Vec<u8>,
 }

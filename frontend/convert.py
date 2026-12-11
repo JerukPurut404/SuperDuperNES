@@ -1,19 +1,22 @@
 """Pure NumPy conversions for the desktop frontend.
 
+
 No SDL and no emulator state here. These functions take the bytes the core
 returns and produce the layouts SDL consumes.
 """
 import numpy as np
 
-FB_WIDTH = 256
+
+FB_WIDTH = 512  # output columns; the core doubles every column of a 256-wide line
 FB_HEIGHT = 224
 FB_BYTES = FB_WIDTH * FB_HEIGHT * 2
 
 
-def expand_bgr555(framebuffer):
-    """Expands the core framebuffer to RGBA8888, shape (224, 256, 4), uint8.
 
-    The input is 256 x 224 little-endian BGR555 words (bit 15 unused). Alpha is
+def expand_bgr555(framebuffer):
+    """Expands the core framebuffer to RGBA8888, shape (224, 512, 4), uint8.
+
+    The input is 512 x 224 little-endian BGR555 words (bit 15 unused). Alpha is
     always 255. A 5-bit level v becomes (v << 3) | (v >> 2): 0 maps to 0 and 31
     maps to 255.
     """
@@ -26,6 +29,7 @@ def expand_bgr555(framebuffer):
         out[:, :, channel] = ((level << 3) | (level >> 2)).astype(np.uint8)
     out[:, :, 3] = 255
     return out
+
 
 
 def planar_to_interleaved(audio):

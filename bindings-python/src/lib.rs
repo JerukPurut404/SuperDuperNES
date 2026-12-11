@@ -7,6 +7,7 @@
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
+use sdnes_core::ppu::render::{FB_HEIGHT, FB_WIDTH};
 use sdnes_core::scheduler::EventKind;
 use sdnes_core::Machine;
 
@@ -248,10 +249,16 @@ impl PyMachine {
         d.set_item("scroll", ppu.scroll_values().to_vec())?;
         Ok(d)
     }
-    /// The last rendered picture: 256 x 224 BGR555 words, little-endian.
+    /// The last rendered picture: 512 x 224 BGR555 words, little-endian.
+    /// 256-wide modes are pixel-doubled. Size: fb_size().
     /// Rows past the drawn lines stay black.
     fn get_framebuffer<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new_bound(py, self.inner.bus.ppu.framebuffer())
+    }
+
+    /// Framebuffer size as (width, height). Fixed at 512 x 224 for milestone 8d.
+    fn fb_size(&self) -> (usize, usize) {
+        (FB_WIDTH, FB_HEIGHT)
     }
 
     /// Starts the scanline and frame clock. Call once after load_rom.

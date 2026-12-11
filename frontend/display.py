@@ -1,24 +1,38 @@
 """Display: one SDL2 window with one streaming RGBA texture.
 
+
 The framebuffer from the core goes through frontend.convert.expand_bgr555 and
-then into the texture. SDL does the scaling with nearest-neighbour filtering.
-The renderer does not sync to vsync, because the frontend paces the emulator.
+then into the texture. The texture is FB_WIDTH (512) columns wide. The window
+is DISPLAY_COLUMNS (256) columns wide, so SDL halves the texture horizontally.
+The core doubles every column of a 256-wide picture, so for those pictures the
+halving is exact. Hi-res pictures will need a different rule.
+SDL does the scaling with nearest-neighbour filtering. The renderer does not
+sync to vsync, because the frontend paces the emulator.
 """
+
 
 from __future__ import annotations
 
+
 import ctypes
+
 
 import sdl2
 
+
 from frontend.convert import FB_HEIGHT, FB_WIDTH, expand_bgr555
+
 
 DEFAULT_SCALE = 3
 TEXTURE_PITCH = FB_WIDTH * 4
+# Window width in logical columns: half the texture. See the module docstring.
+DISPLAY_COLUMNS = FB_WIDTH // 2
+
 
 
 def _sdl_error() -> str:
     return sdl2.SDL_GetError().decode("utf-8", "replace")
+
 
 
 class Display:
@@ -44,7 +58,7 @@ class Display:
             title.encode("utf-8"),
             sdl2.SDL_WINDOWPOS_CENTERED,
             sdl2.SDL_WINDOWPOS_CENTERED,
-            FB_WIDTH * scale,
+            DISPLAY_COLUMNS * scale,
             FB_HEIGHT * scale,
             sdl2.SDL_WINDOW_SHOWN,
         )
@@ -75,13 +89,13 @@ class Display:
     def close(self) -> None:
         if self.texture:
             sdl2.SDL_DestroyTexture(self.texture)
-            self.texture = None
+        self.texture = None
         if self.renderer:
             sdl2.SDL_DestroyRenderer(self.renderer)
-            self.renderer = None
+        self.renderer = None
         if self.window:
             sdl2.SDL_DestroyWindow(self.window)
-            self.window = None
+        self.window = None
         if self._video_started:
             sdl2.SDL_QuitSubSystem(sdl2.SDL_INIT_VIDEO)
-            self._video_started = False
+        self._video_started = False

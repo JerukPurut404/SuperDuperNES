@@ -36,12 +36,12 @@ def test_five_bit_levels_expand_by_bit_replication():
 
 
 def test_shape_and_pixel_order_follow_the_framebuffer():
-    # Word 0 is the top-left pixel; the first pixel of row 1 is word 256.
+    # Word 0 is the top-left pixel; the first pixel of row 1 is word 512.
     words = np.zeros(FB_BYTES // 2, dtype="<u2")
     words[0] = 0x001F
-    words[256] = 0x7C00
+    words[512] = 0x7C00
     rgba = expand_bgr555(words.tobytes())
-    assert rgba.shape == (224, 256, 4)
+    assert rgba.shape == (224, 512, 4)
     assert pixel(rgba, 0, 0) == (255, 0, 0, 255)
     assert pixel(rgba, 0, 1) == (0, 0, 255, 255)
 

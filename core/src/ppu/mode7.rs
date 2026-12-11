@@ -16,7 +16,7 @@
 use super::{BG1HOFS, BG1VOFS, M7A, M7B, M7C, M7D, M7X, M7Y};
 use crate::state::{StateError, StateReader, StateWriter};
 
-/// Columns in one output line. Equal to FB_WIDTH in render.rs.
+/// Columns in one output line. Equal to LINE_WIDTH in render.rs.
 const LINE_WIDTH: usize = 256;
 
 /// M7SEL bit 0: horizontal flip. Bit 1: vertical flip. Bits 7-6: repeat.

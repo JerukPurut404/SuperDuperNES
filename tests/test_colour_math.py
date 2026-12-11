@@ -19,7 +19,7 @@ def make_rom() -> bytes:
 
 
 def screen(m: Machine) -> np.ndarray:
-    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 256)
+    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 512)[:, ::2]
 
 
 def test_fixed_colour_shows_only_inside_the_window():

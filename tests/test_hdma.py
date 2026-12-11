@@ -19,7 +19,7 @@ def make_rom() -> bytes:
 
 def screen(m: Machine) -> np.ndarray:
     """The last frame as 224 rows of 256 BGR555 words."""
-    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 256)
+    return np.frombuffer(m.get_framebuffer(), dtype="<u2").reshape(224, 512)[:, ::2]
 
 
 def run_frames(m: Machine, count: int) -> None:

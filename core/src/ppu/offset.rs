@@ -286,7 +286,7 @@ mod tests {
 
     fn pixel(p: &Ppu, x: usize, y: usize) -> u16 {
         let fb = p.framebuffer();
-        let i = (y * FB_WIDTH + x) * 2;
+        let i = (y * FB_WIDTH + 2 * x) * 2;
         u16::from(fb[i]) | (u16::from(fb[i + 1]) << 8)
     }
 
