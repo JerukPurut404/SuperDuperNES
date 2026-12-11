@@ -72,7 +72,9 @@ impl Machine {
 
     /// Runs CPU instructions until the master clock reaches `target`. Returns
     /// the number of clocks run. The last instruction can finish past `target`,
-    /// so the clock may overshoot by up to one instruction. Callers should pass
+    /// so the clock may overshoot by up to one instruction.
+    /// A `$420B` write runs its DMA inside that one instruction, so the
+    /// overshoot can be as long as the DMA. Callers should pass
     /// absolute targets (for example, `frame_start + FRAME_CLOCKS`) so the
     /// overshoot does not add up across calls.
     pub fn run_until(&mut self, target: u64) -> Result<u64, Unimplemented> {

@@ -1505,3 +1505,66 @@ Not verified
 
 Verification
 - Chain counts for this milestone are recorded in the commit message.
+
+## Milestone 8c: offset-per-tile and mode 2
+
+Sources: snes9x gfx.cpp L346-372 (DO_BG offset flag), L389-411 (mode calls),
+L1232-1371 (offset lookup and application), L1266 (enable mask), L271-293
+(LineData stores register + 1), L1287-1291 (VOff), L1330-1345 (column),
+L1240-1249 and L1285-1308 (relay Q4, table row). Relayed by the user; not copied.
+
+Implemented:
+- The table row comes from BG3VOFS alone, read per line. There is no output-line
+  term and no stepping every 8 lines (relay Q4).
+- Column: BG3 HOFS plus the layer's column. 8-pixel cells, or 16-pixel cells when
+  BG3 uses 16x16 tiles (BGMODE bit 6).
+- Enable: BG1 uses bit 13 (0x2000), BG2 bit 14 (0x4000), as 0x2000 << n.
+- The leftmost column keeps the layer's own scroll for the first 8 - (hscroll & 7)
+  pixels.
+- The horizontal result keeps the layer's fine scroll bits.
+- Mode 2: the vertical offset is the entry one row below (row delta 8).
+  Mode 4: bit 15 of the entry makes it a vertical offset.
+- 16x16 offset cells: 1024-pixel offset space, row shift 4 (relay Q2).
+- Mode 4 wiring [opt(0, 8, 0), opt(1, 2, 0)]: BG1 8bpp and BG2 2bpp, offset on
+  both, voffoff 0 (relayed mode calls, gfx.cpp L389-411).
+
+ASSUMPTION:
+- Large BG3 maps (64 wide or tall) in modes 2 and 4: the vertical lookup uses the
+  same screen-block selection as the horizontal one. snes9x computes it as
+  s + VOffsetOffset, which can land in a different block when the horizontal read
+  crosses one. Unverified.
+- The vertical cell value is used without snes9x's +1, because BG_LINE_OFFSET
+  supplies the one-line shift. Unverified against a frame.
+- Layer map sizes carried from 8a: bit 0 = 64 wide, bit 1 = 64 tall.
+
+Not verified:
+- Aligned frames checked so far (see Frames below). Neither proves the table
+  path: Puzzle Bobble 1344 has no table effect, and Tetris 2266 has one on 9
+  lines only. The render test
+  mode2_offset_moves_bg1_columns_in_the_render checks the mechanism only: pixel
+  (8,0) changes from 0x03E0 to 0x7C00 when BG3 has the offset entry.
+- Super Bomberman 2 is not a mode 2 game.
+- Frames (clock frames: frame N starts at N * 357368; frame_lines.py labels are N+1):
+  Tetris Attack 2266, mode 2: the table changes BG1 only on lines 215-223
+  (BG3 vscroll 32, vertical row 5, 24 cells per line). The bottom 9 rows of
+  frame_dumps/aligned_2266.png were checked by eye: seamless. Weak evidence: a
+  wrong table path could also look plausible over 9 lines.
+  Puzzle Bobble 1344, mode 4: every row 1 entry is $A0FF (offset 255), equal to
+  BG1VOFS 255, so the table changes nothing on that frame.
+- Scan (scripts/opt_scan.py, every 16 frames): Tetris Attack has a table change on
+  BG1 on every sampled frame from 2256 to 2320 (2240 has none): lines 215-223,
+  vertical cells only, 216 per frame, no horizontal cells. Puzzle Bobble 1344-4000:
+  167 sampled frames, none with a table change on BG1. Lit mode 4 covers 2583 of
+  the 2657 frames in that range (line_mode_scan). Gap: no sampled mode 4 frame
+  shows the table changing BG1, so the mode 4 offset path is not visibly exercised.
+
+Spec corrections:
+- The committed row term y + BG3VOFS (a6170a0) was wrong. abd6ace changes it to
+  BG3VOFS alone.
+- abd6ace changes two test expectations: mode2_vertical_offset_comes_from_the_row_below
+  (no line argument) and horizontal_row_follows_the_output_line, renamed
+  horizontal_row_follows_bg3_vscroll.
+
+Verification:
+- a6170a0: Rust 587 passed, pytest 128 passed.
+- abd6ace: Rust 590 passed, pytest 128 passed.
