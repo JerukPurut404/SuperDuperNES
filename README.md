@@ -1,37 +1,48 @@
 # SuperDuperNES
 
+
 A from-scratch SNES emulator with a deterministic Rust core, a PyO3 binding
 layer, and a Python desktop frontend.
+
 
 It is an original implementation written against hardware documentation and
 test behaviour. No code is copied from other emulators, and no ROM is included
 in this repository. Users supply their own legally obtained ROM files.
 
+
 ## Progress
 
-**Overall:** `███████████████░░░░░` **approximately 74%**
+
+**Overall:** `███████████████░░░░░` **approximately 75%**
+
 
 This is a rough feature-weighted estimate, not a game-compatibility score.
+
 
 | Area | Progress | Status |
 |---|---:|---|
 | Core foundation | 100% | Workspace, scheduler, deterministic state, save-state container |
 | 65C816 CPU | 90% | Extensive opcode coverage, including MVN/MVP (operand order and cycle counts unverified) |
 | Bus, DMA, HDMA and joypad ports | 95% | LoROM and HiROM with header selection, WRAM, mirrors, general DMA, HDMA, cartridge SRAM, manual controller ports `$4016`/`$4017` (pad 2 empty by default), auto-joypad registers; `$4212` bits 0 and 6 not modelled |
-| PPU | 65% | Registers, VRAM/CGRAM/OAM ports, mode 1 backgrounds and sprites, mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks through TMW/TSW (BG3 and BG4 $2124 selector bits confirmed by snes9x; OBJ window 2 bits and WBGLOG/WOBJLOG logic fields ASSUMPTION); mode 0 four-BG render (8a); modes 3-4, 8bpp and direct colour (8b); modes 2 and 4 with offset-per-tile (8c, frame check partial); modes 5 and 6 missing |
+| PPU | 70% | Registers, VRAM/CGRAM/OAM ports, modes 0-4 and 7 rendering (mode 0 four BGs, modes 2 and 4 with offset-per-tile, 8bpp and direct colour in modes 3-4), mode 7 plane (partial), TM/TS, colour math in the math window; BG and OBJ window masks through TMW/TSW (BG3 and BG4 `$2124` selector bits confirmed by snes9x; OBJ window 2 bits and WBGLOG/WOBJLOG logic fields ASSUMPTION); hi-res modes 5 and 6 rendered at 512 columns (no frame check yet; mode 6 column step pending) |
 | APU | 95% | All 256 SPC700 opcodes, original IPL boot ROM (block upload protocol), S-DSP voices, BRR, envelope and echo |
 | Desktop frontend | 70% | SDL display, SDL audio, frame loop, keyboard-to-joypad mapping (Return and keypad Enter both send Start); saves, rewind and UI pending |
 | Android | 0% | Planned after the desktop frontend is usable |
 
+
 Current snapshot:
 
-- **569 Rust tests passing** (`cargo test -p sdnes-core`).
-- **128 pytest tests passing** on the current tree.
+
+- **599 Rust tests passing** (`cargo test -p sdnes-core`).
+- **130 pytest tests passing** on the current tree.
 - The repository builds and tests without any ROM present.
 - **Super Bomberman 2 (USA)** is playable. Buttons and gameplay were confirmed in the desktop window.
+- **Tetris Attack** and **Puzzle Bobble (Bust-A-Move)** run in the desktop window with no issues reported.
 - **Super Mario World (USA)** boots, produces audio, draws the title screen with sprites and the Nintendo logo, plays with the keyboard, and the circle transition works. One known problem is being checked: the "pick up a shell" popup (Yoshi's Island 1) now draws its text in front of sprites on the probed frame. See the investigation under Known gaps.
 
+
 ## Layout
+
 
 | Path | Language | Role |
 |---|---|---|
@@ -43,7 +54,9 @@ Current snapshot:
 | `scripts/` | Python | Diagnostic probes and analysis. Not yet tracked in git. |
 | `RUST-NOTES.md` | Markdown | Implementation notes and the list of unverified assumptions. |
 
+
 ## Architecture rules
+
 
 - **The core is pure.** Emulation code uses no filesystem, threads, wall-clock
   time, printing or platform APIs.
@@ -52,14 +65,16 @@ Current snapshot:
 - **Deterministic scheduling.** Events are ordered by absolute master-clock
   time and insertion sequence.
 - **Save states are versioned data.** They use the `SDNESv01` magic,
-  `STATE_VERSION` 24, and length-prefixed chunks: `CPU `, `BUS `, `SREG`,
-  `DMA `, `PPU `, `APU ` and `SCHD`.
+`STATE_VERSION` 24, and length-prefixed chunks: `CPU `, `BUS `, `SREG`,
+`DMA `, `PPU `, `APU ` and `SCHD`.
 - **Python is the frontend boundary.** The desktop application talks to the
   core only through the PyO3 `sdnes.Machine` API.
 - **Android remains possible.** The public core API uses plain values and byte
   buffers, so it can later be exposed through a cdylib, UniFFI or a JNI shim.
 
+
 ## What works
+
 
 - [x] Rust workspace with `sdnes-core` and PyO3 bindings
 - [x] 65C816 registers, addressing modes, flags and interrupts
@@ -69,7 +84,10 @@ Current snapshot:
 - [x] General DMA and HDMA
 - [x] Versioned, transactional save states
 - [x] PPU registers and VRAM/CGRAM/OAM ports
-- [x] Background mode 1 rendering into a 256×224 BGR555 framebuffer
+- [x] Framebuffer 512×224 BGR555; 256-column modes are pixel-doubled
+- [x] Background mode 1 rendering into that framebuffer
+- [x] Background modes 0 to 4 and 7 rendering: mode 0 with four BGs, modes 2 and 4 with offset-per-tile, modes 3 and 4 with 8bpp and direct colour
+- [x] Hi-res modes 5 and 6 rendered at 512 columns (no frame check yet)
 - [x] BG vertical offset of output row + 1, as in snes9x
 - [x] Scroll registers share one write latch, as in snes9x; mode 7 keeps its own latch
 - [x] Sprite (OBJ) rendering with the OBSEL size and name-base settings
@@ -93,12 +111,16 @@ Current snapshot:
 - [x] Super Bomberman 2 (USA) playable
 - [x] Super Mario World circle transition
 
+
 ## Known gaps
+
 
 ### Super Mario World popup
 
+
 The "pick up a shell" popup (Yoshi's Island 1) was drawn partly behind the
 yellow box and cloud-floor sprites. With TMW applied, the text is in front on the probed frame. Findings:
+
 
 - [x] The white text is on BG3. Removing BG3 from the frame removes it.
 - [x] Text draws in front of the sprites with TMW set (probe frame 4617, one run).
@@ -111,13 +133,17 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
 - Probes: `scripts/popup_probe.py` (PPU state dump), `scripts/layer_probe.py`
   (single-layer renders), `scripts/layer_analyse.py` (pixel analysis).
 
+
 ### Other game-specific
 
+
 - [ ] Per-line window writes: channel 7 HDMA (table `$00927C`, destination
-  `$2126`/`$2127`) is confirmed; the game code that fills the table is not
+`$2126`/`$2127`) is confirmed; the game code that fills the table is not
   identified.
 
+
 ### Hardware and timing
+
 
 - [ ] `$4212` bits 0 (auto-joypad busy) and 6 (H-blank) are not modelled; the
   register returns `$80`. Auto-joypad timing (snes9x runs it at V+3) is
@@ -132,7 +158,9 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
 - [ ] MVN/MVP operand order and cycle counts unverified against the W65C816S
   table.
 
+
 ### PPU
+
 
 - [ ] BG3 and BG4 `$2124` selector bits are confirmed by the snes9x relay
   (`ppu.cpp` L643-655). OBJ `$2125` bits, the WBGLOG/WOBJLOG logic fields and
@@ -143,9 +171,15 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
   in snes9x; direct-colour mode (`$2130` bit 0) not yet checked. The plane
   takes the BG1 window mask, as snes9x does (relayed; one unit test, no game
   frame).
-- [ ] PPU modes 5 and 6 still missing: modes 0 (8a), 3-4 with direct colour (8b), and modes 2 and 4 with offset-per-tile (8c) drawn; no frame check for mode 0 yet;
-  mode 2 and mode 4 frame checks partial (no discriminating mode 4 frame found); modes
-  5–6 hi-res in 8d. Mosaic and interlace also open.
+- [ ] Hi-res modes 5 and 6 are rendered at 512 columns with no frame check
+  yet. The mode 6 offset-per-tile column step still follows BG3 tile size
+  (16 px when BG3 is big); hi-res needs 8 px, planned for 8d step 3. Hi-res
+  sprite pixels and subscreen blend gating are open snes9x questions.
+  Interlace (448-row output in snes9x) and mosaic are not modelled.
+- [ ] Hi-res output is shown downsampled in the 256-column window
+  (`DISPLAY_COLUMNS = FB_WIDTH // 2`); this is the 8d decision.
+- [ ] No complete frame check for modes 0, 2 and 4: mode 0 has none yet; modes
+  2 and 4 are partial (no discriminating mode 4 offset-per-tile frame found).
 - [ ] Sprite OAM priority rotation (`$2103` bit 7) deferred.
 - [ ] CGWSEL colour-math regions: regions confirmed by a second source;
   numeric encodings still ASSUMPTION.
@@ -153,7 +187,9 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
   supplied reference and covered by tests; no second source for the numeric
   encodings.
 
+
 ### Frontend and tooling
+
 
 - [ ] Gamepad (controller) input not supported.
 - [ ] `audio_dropped` reports large counts in headless runs. Suspected cause:
@@ -166,57 +202,75 @@ yellow box and cloud-floor sprites. With TMW applied, the text is in front on th
 - [ ] Cycle timing audit.
 - [ ] Android build and frontend.
 
+
 ## Build and test
 
+
 Requirements:
+
 
 - Rust stable
 - Python 3.10 or newer
 - A Python virtual environment
 
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate       # Windows: .venv\Scripts\activate
 
+
 python -m pip install 'maturin>=1.5,<2' pytest numpy
 python -m pip install 'pysdl2>=0.9.16' 'pysdl2-dll>=2.28'
+
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p sdnes-core
 
+
 maturin develop --release
 python -m pytest -q
 ```
+
 
 Use `cargo test -p sdnes-core`, not `cargo test --workspace`. The bindings
 crate uses PyO3's `extension-module` feature, so its Rust test binaries do not
 link in the normal way. The core crate contains the Rust logic and its tests.
 
+
 The tests create synthetic ROM data where needed. They do not require a
 commercial ROM.
 
+
 ## Run
 
+
 Supply your own `.sfc` or `.smc` file:
+
 
 ```bash
 python -m frontend.app "path/to/game.sfc"
 ```
 
+
 Run a fixed number of frames:
+
 
 ```bash
 python -m frontend.app "path/to/game.sfc" --frames 300
 ```
 
+
 Disable audio:
+
 
 ```bash
 python -m frontend.app "path/to/game.sfc" --no-audio
 ```
 
+
 Keyboard controls:
+
 
 | Keyboard | SNES pad |
 |---|---|
@@ -231,13 +285,17 @@ Keyboard controls:
 | Right Shift | Select |
 | Escape or closing the window | Exit |
 
+
 ## Development notes
+
 
 See `RUST-NOTES.md` for implementation notes, design decisions and every
 unverified timing or hardware-layout assumption. Values that have not been
 checked against a reliable source are marked `ASSUMPTION` in both the code and
 the notes. Diagnostic scripts in `scripts/` are not yet part of the repository.
 
+
 ## Licence
+
 
 See `LICENSE`.
